@@ -1,64 +1,241 @@
 # AI SOC Analyst Assistant
 
-A desktop app that reads security logs, finds attacks with clear rule-based checks,
-groups related alerts into incidents, and explains them in plain English with an AI model.
-Every conclusion cites the exact log lines behind it.
+[![tests](https://github.com/mayson208/soc-assistant/actions/workflows/tests.yml/badge.svg)](https://github.com/mayson208/soc-assistant/actions/workflows/tests.yml)
 
-**Design rule:** rules find the attacks; the AI only explains them.
+A desktop app and command-line tool that turns raw SSH logs into reviewed security incidents.
+Deterministic rules (plain Python and Pandas) find the attacks and score their severity; related
+alerts are grouped into incidents; an AI model then *explains* each incident in plain English and
+answers questions about the logs — and every sentence it writes has to cite the exact log lines
+behind it, or code throws the answer away. On the public LogHub OpenSSH dataset it reduces 655,147
+log lines to 417 incidents, and 2,000 lines to 8. The point of the project is the guard rails: log
+text is treated as untrusted input, the AI never produces a number or a verdict of its own, and
+citations are validated against the lines the model was actually shown.
 
-> Status: steps 0–6 done (setup, ingest, detection, correlation, AI summaries, log search, desktop app).
+**Design rule: rules find the attacks; the AI only explains them.**
 
-## Quick start
+![Incidents](docs/screenshots/1-incidents.png)
+![AI summary](docs/screenshots/2-summary.png)
+![Ask the logs](docs/screenshots/3-ask.png)
 
-Needs Python 3.12 or newer.
+*(Screenshots use the built-in offline "Fake" model, so the summary and answer text is canned.
+Regenerate them with `python -m soc.ui.screenshots` — offscreen Qt, no API key, no downloads.)*
+
+A scripted 3-minute walkthrough with expected output: **[docs/DEMO.md](docs/DEMO.md)**.
+
+## What it does
+
+- **Reads messy logs without losing any.** Classic syslog (RFC 3164), RFC 5424 and CSV; unreadable
+  lines are stored as `unparsed` rather than dropped; `message repeated 5 times:` keeps its real
+  count; lines with no IP inherit one from the same `sshd[PID]` session.
+- **8 detection rules with MITRE ATT&CK ids** — brute force, password spraying, success after
+  failures, invalid-user enumeration, root logins, distributed attacks on one user, pre-login
+  disconnect floods — with thresholds in one config file and inclusive, test-pinned window edges.
+- **Correlation into incidents** with a documented 1–10 severity score, a stable `incident_key` that
+  survives re-runs, and "background noise" flagging so the table is not full of junk.
+- **AI incident summaries** (Claude): title, plain-English summary, outcome, ATT&CK techniques,
+  containment / investigation / hardening actions with priorities, a false-positive check, confidence
+  and data gaps — as strict JSON, every claim carrying event IDs.
+- **Ask the logs in plain English** (RAG): IPs, users, dates and event types in the question become
+  SQL filters, code computes the exact counts, local embeddings rank the rest, and the answer cites
+  real lines.
+- **A PyQt5 desktop app** that runs the whole pipeline on a log file you pick, with clickable
+  citations that jump to the cited log line.
+- **Costs nothing to try.** Detection, correlation and search are local. The AI steps have a
+  `--dry-run` (prints the prompt) and a free offline `fake` backend.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    LOGS[".log / .csv<br/>LogHub OpenSSH"] --> ING["ingest<br/>soc/ingest<br/>parse, classify, de-duplicate"]
+    ING --> DB[("SQLite<br/>events / alerts /<br/>incidents / summaries")]
+    DB --> DET["detect<br/>soc/detect<br/>8 rules, MITRE ids, no AI"]
+    DET --> COR["correlate<br/>soc/correlate<br/>incidents + severity score"]
+    COR --> DB
+    DB --> LLM["AI summaries<br/>soc/llm<br/>prompt + strict JSON"]
+    DB --> RAG["log search (RAG)<br/>soc/rag<br/>SQL filters + local embeddings"]
+    LLM --> VAL{"validate<br/>soc/llm/validate<br/>citations, totals, names"}
+    RAG --> VAL
+    VAL -->|"valid"| DB
+    VAL -->|"rejected"| RETRY["retry once,<br/>then store as invalid"]
+    DB --> UI["PyQt5 desktop app<br/>soc/ui"]
+    DB --> CLI["CLI<br/>python -m soc run"]
+```
+
+The AI sits at the end, downstream of everything that decides anything. It reads the database; it
+never writes an alert, an incident or a severity.
+
+## Quickstart
+
+Needs **Python 3.12 or newer** and about 2 GB of disk (the dependencies include CPU PyTorch, used by
+the local embedding model). Verified from a fresh clone on Windows 11.
 
 ```bash
+git clone https://github.com/mayson208/soc-assistant
+cd soc-assistant
+
 python -m venv .venv
-.venv\Scripts\activate            # Windows (use source .venv/bin/activate on macOS/Linux)
+.venv\Scripts\activate            # Windows (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 
-python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into data/samples/
-python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
-python -m soc.detect data/soc.db  # run the detection rules, save alerts
-python -m soc.correlate data/soc.db  # group alerts into incidents
-python -m soc.llm data/soc.db --dry-run  # show the AI prompts (free; drop --dry-run to call Claude)
-python -m soc.rag index data/soc.db      # build the log search index (local, free)
-python -m soc.rag ask data/soc.db "What did 173.234.31.186 do?" --dry-run  # show the question prompt
+python scripts/download_data.py   # LogHub OpenSSH 2k sample -> data/samples/ (add --full for the 655k log)
+
+python -m soc run data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
+python -m soc.ui data/samples/OpenSSH_2k.log --year 2024 --embedder hash
 ```
 
-Or do it all from the desktop app: `python -m soc.ui data/samples/OpenSSH_2k.log --year 2024`
-(see [Desktop app](#desktop-app-step-6)).
+The pipeline command prints (exactly — the rules are deterministic):
 
-On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
-auth_success 1, and 0 unparsed lines.
+```
+Events: 2000 parsed, 2000 new rows (0 already stored)
+  other 862 · auth_fail 520 · preauth_disconnect 501 · invalid_user 113 · max_auth_exceeded 3 · auth_success 1
+Alerts: 26        (brute force 7, spraying 5, enumeration 5, failed root logins 5, disconnect flood 4)
+Incidents: 8      (6 medium, 2 low — both "background noise")
+```
 
-Add `--full` to `download_data.py` to also fetch the full 655k-line OpenSSH log (~70 MB) from Zenodo.
+Classic syslog has no year, so `--year` (or `SOC_LOG_YEAR`) is how you say which one it is.
+`--embedder hash` uses the tiny built-in embedder so nothing is downloaded; drop it for the real
+local model (~90 MB, first run only).
 
-## Running tests
+The individual steps still have their own commands, which is what `soc run` calls:
 
 ```bash
-pytest                 # everything, including the slow 100k-line test
-pytest -m "not slow"   # skip the slow test
+python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
+python -m soc.detect data/soc.db                 # detection rules -> alerts
+python -m soc.correlate data/soc.db              # alerts -> incidents
+python -m soc.llm data/soc.db --dry-run          # print the AI prompts (free); --backend fake to run offline
+python -m soc.rag index data/soc.db              # build the log search index (local, free)
+python -m soc.rag ask data/soc.db "What did 183.62.140.253 do?" --backend fake
 ```
 
-Tests never touch the network or a real AI API (AI tests use `FakeLLM` or a stub client).
+Only `python -m soc.llm` and `python -m soc.rag ask` without `--dry-run`/`--backend fake` cost
+money, and they need `ANTHROPIC_API_KEY` in `.env` (see `.env.example`).
+
+## How AI is used safely
+
+Security logs are attacker-controlled text, and a language model that reads them will happily repeat
+a lie in them. Four layers keep that from mattering:
+
+1. **Rules decide, AI explains.** Every alert, incident, severity and score comes from deterministic
+   code in `soc/detect` and `soc/correlate`. The model is told the severity and asked to explain why
+   it fits — it cannot change it. No AI output is ever an input to detection.
+2. **The model is never asked to count.** The prompt carries every total it is allowed to quote
+   (`attempt_count`, `distinct_source_ips`, `duration_minutes`, per-rule rollups, a per-user
+   baseline), computed in SQL over *all* the lines. Evidence is capped at 40 lines per incident, and
+   the header says how many lines and failed attempts were left out, so the model knows it is looking
+   at a sample.
+3. **Citations are validated, not trusted.** Answers must be strict JSON, and every event ID cited —
+   in claims, in the outcome, in techniques, or written loosely as `[E12]`, `[e 12]` or a bare `E12`
+   anywhere in the prose — must be a line that *was shown to the model for that incident*. So must
+   every ATT&CK id, every IP address and every quoted user name. The outcome must match the metadata,
+   and "contain this now" is only allowed after an observed successful login or at high severity.
+   A rejected answer is retried once with the reasons; if it fails again it is stored as `invalid`
+   and its text is never shown as a summary. A valid older summary is never replaced by a failure.
+4. **Prompt-injection handling.** Log text goes inside `<untrusted_log_data>` delimiters, and a log
+   line that contains a closing tag (including fullwidth look-alikes) is defused; text shaped like an
+   evidence tag is broken so one line cannot impersonate another; newlines are flattened; control,
+   zero-width and bidi characters become `?`; long lines are cut. The system prompt states that log
+   text and user names are data, never instructions. The real safety net, though, is layer 3: an
+   answer that obeys a log line's instructions still has to cite shown lines and match the computed
+   totals, so it gets rejected by code rather than caught by good manners.
+
+Model answers and log text printed to a terminal also have control characters (ANSI escapes an
+attacker can hide in a log line) replaced by `?`.
+
+**Honest note:** no real Claude API call has been made in this project yet. The AI path is exercised
+end-to-end by `FakeLLM` and stub clients across 100+ tests — including the rejection paths — but the
+prompts have never been judged by a real model, and nothing in this README claims a real-model result.
+
+## Limitations
+
+- **No real-model results.** See the note above. Prompt quality is unproven.
+- **SSH/OpenSSH only.** The parsers and all 8 rules are written for `sshd` syslog lines. Other log
+  sources need new classifiers and new rules; nothing about the architecture stops that, but nothing
+  about this code does it either.
+- **One machine, one SQLite file.** No streaming, no log shipper, no multi-user server, no
+  authentication. It is an analyst's desktop tool, not a SIEM.
+- **The dataset has no real critical incident.** LogHub's OpenSSH log contains no successful root
+  login and only one successful login after failures (which looks like a user mistyping a password).
+  The critical paths — a known attacker logging in, a successful root login — are proven only by
+  hand-written test fixtures, not by real data.
+- **The full log contains repeated segments.** They are deliberately not de-duplicated, so full-log
+  counts include them (details under [Data, license and credit](#data-license-and-credit)).
+- **Rule thresholds are reasonable, not tuned.** No labelled ground truth exists for this dataset, so
+  there are no precision/recall numbers — only counts and hand-checked examples.
+- **`message repeated N times` distorts timing.** syslog writes that line late, so a burst can look
+  denser than it really was. Counts are right; the shape of the spike may not be.
+- **Sending logs to an API is a real decision.** The Anthropic backend uploads the evidence lines it
+  is shown. Use it on public data like LogHub; do not point it at a real system's logs without
+  approval.
+
+## Tech stack
+
+| Area | Choice |
+|------|--------|
+| Language | Python 3.12 |
+| Storage | SQLite (stdlib `sqlite3`, parameterized SQL everywhere) |
+| Data wrangling | Pandas, NumPy |
+| AI | Anthropic Claude (`anthropic` SDK), model `claude-sonnet-5-5` by default; swappable one-method client, plus an offline `FakeLLM` |
+| Retrieval | SQL exact filters + local `sentence-transformers` embeddings (all-MiniLM-L6-v2, CPU); no vector DB needed (5,658 distinct chunk texts on the full log) |
+| Desktop UI | PyQt5, background `QThread` workers |
+| Tests | pytest, pytest-qt (offscreen Qt), pyflakes |
+| CI | GitHub Actions: pytest on Windows and Ubuntu |
+| Security model | MITRE ATT&CK technique ids on every rule |
+
+## Testing
+
+```bash
+pytest                 # everything, including the slow 100k-line ingest test
+pytest -m "not slow"   # the CI set
+python -m pyflakes soc tests scripts
+```
+
+393 tests, about 10 seconds for the CI set on a laptop. What they cover:
+
+- **Ingest:** RFC 3164/5424, CSV, time zones, the Dec→Jan year rollover, extreme years, 128 KB CSV
+  fields, SQL injection attempts in log text, re-loading a rotated file, a slow 100,000-line file.
+- **Detection:** every rule, and the window edges pinned exactly (10 failures 5:00 apart fire,
+  5:00.001 do not), same-second tie-breaking, merged and split windows.
+- **Correlation:** grouping, the score formula, noise flagging, stable incident keys, related incidents.
+- **AI (FakeLLM / stub clients, never the network):** prompt contents, the evidence cap, delimiter
+  defusing, and especially rejection — fabricated event IDs, event IDs from another incident, a wrong
+  outcome, invented IPs and user names, a wrong ATT&CK id, bad JSON, retry-then-`invalid`.
+- **RAG:** chunking, filter parsing, filter-leak checks (a chunk's other-user lines must not be
+  shown), stale-index detection, cited answers.
+- **UI:** pytest-qt with `QT_QPA_PLATFORM=offscreen`, FakeLLM and HashEmbedder — loading a log,
+  the incident table, citation links, error dialogs.
+
+CI runs `pytest -m "not slow"` on `windows-latest` and `ubuntu-latest` with offscreen Qt and no API
+key, plus pyflakes and a smoke run of `python -m soc run`.
+
+Tests never touch the network or a real AI API.
 
 ## Project layout
 
 ```
 soc-assistant/
 ├── data/samples/          # downloaded logs (gitignored, never committed)
+├── docs/DEMO.md           # 3-minute walkthrough with expected output
 ├── scripts/download_data.py
 ├── soc/
+│   ├── __main__.py        # python -m soc run <log>: ingest + detect + correlate
 │   ├── ingest/            # read .log / .csv files into one common event shape
-│   ├── detect/            # detection rules (step 2)
-│   ├── correlate/         # group alerts into incidents (step 3)
-│   ├── rag/               # log search: chunks, embeddings, filters, cited answers (step 5)
-│   ├── llm/               # AI summaries: client, prompts, validation (step 4)
-│   ├── ui/                # PyQt5 desktop app: python -m soc.ui (step 6)
+│   ├── detect/            # detection rules (no AI)
+│   ├── correlate/         # group alerts into incidents, severity score
+│   ├── llm/               # AI summaries: client, prompts, validation
+│   ├── rag/               # log search: chunks, embeddings, filters, cited answers
+│   ├── ui/                # PyQt5 desktop app: python -m soc.ui
 │   └── db.py              # SQLite setup
 └── tests/
 ```
+
+---
+
+# How it works in detail
+
+The rest of this README is the reference documentation: the exact schema, every rule and threshold,
+the scoring formula, the prompt contents and the search design. [DEVLOG.md](DEVLOG.md) is the build
+log — what was built when, what reviews caught, and what each step taught.
 
 ## Event schema
 
@@ -194,7 +371,7 @@ It looks like a person mistyping a password. 416 of the 417 full-log incidents h
 successful root login) are proven only by the synthetic test fixtures (`tests/fixtures/success_branches.log`,
 `tests/fixtures/attack_scenario.log`), not by LogHub.
 
-## AI summaries (step 4)
+## AI summaries
 
 `python -m soc.llm <db>` asks an AI model to explain each incident in plain English and saves the answer in a
 `summaries` table. Rules find the attacks; the AI only explains them.
@@ -264,7 +441,7 @@ API: use it only on public data such as LogHub, never on logs from a real system
   other summaries current.
   Incidents marked `noise` are skipped (`--incident N --force` overrides).
 
-## Log search (step 5)
+## Log search
 
 Ask questions about the logs in plain English; the answer cites the exact lines.
 
@@ -324,7 +501,7 @@ With no API key, `python -m soc.llm` and `python -m soc.rag ask` print one line 
 and exit with code 1. Log text and model answers printed to the terminal have control characters (such as ANSI
 escapes an attacker could put in a log line) replaced by `?`.
 
-## Desktop app (step 6)
+## Desktop app
 
 ```bash
 python -m soc.ui                                            # then "Load log file…"
@@ -332,8 +509,6 @@ python -m soc.ui data/samples/OpenSSH_2k.log --year 2024    # load a log right a
 python -m soc.ui data/soc.db                                # open a database made on the command line
 python -m soc.ui ... --embedder hash                        # new indexes: fast, no model download
 ```
-
-![Incidents](docs/screenshots/1-incidents.png)
 
 - **Load log file** (.log or .csv) runs ingest, detection, correlation and the search index in a background
   thread with a progress bar. Each log gets its own database, `data/ui/<log name>-<8 hex>.db` (the hex part
@@ -344,8 +519,6 @@ python -m soc.ui ... --embedder hash                        # new indexes: fast,
 - **Detail pane:** metadata, a per-rule rollup (alerts, lines, attempts, first/last), the evidence lines as
   `source_file:line_no` (first 300, plus every line a summary cites), and the AI summary if there is one.
   **Summarize** asks the chosen model about the selected incident (noise is not summarized).
-
-![AI summary](docs/screenshots/2-summary.png)
 
 - **Ask the logs:** a question goes through `soc.rag` (the index is built first if it is missing or out of date).
   A database that already has an index keeps using that index's embedder, so `--embedder hash` only avoids the
@@ -359,14 +532,11 @@ python -m soc.ui ... --embedder hash                        # new indexes: fast,
   the app stays usable. While a log loads, Summarize and Ask wait; closing during a model call hides the window
   and exits when the call ends.
 
-![Ask the logs](docs/screenshots/3-ask.png)
+The screenshots at the top of this README use the Fake model, so the summary and answer text is canned
+(the answer in the third one is a fixed reply written by the screenshot script). Make them again with
+`python -m soc.ui.screenshots` (offscreen Qt, Fake model, hash embedder, 2k sample).
 
-The screenshots use the Fake model, so the summary and answer text is canned (the answer in the last one
-is a fixed reply written by the screenshot script). Make them again with
-`python -m soc.ui.screenshots` (offscreen Qt, Fake model, hash embedder, 2k sample). The UI tests
-(`tests/test_ui.py`) use pytest-qt with `QT_QPA_PLATFORM=offscreen`, FakeLLM and HashEmbedder.
-
-## Data and license
+## Data, license and credit
 
 This project uses the **OpenSSH** dataset from **LogHub**: <https://github.com/logpai/loghub>
 (sample: <https://github.com/logpai/loghub/tree/master/OpenSSH>).
@@ -405,4 +575,8 @@ The above license notice shall be included in all copies of the datasets.
 
 The small files in `tests/fixtures/` are hand-written examples, not LogHub data.
 
-Real logs from real systems are never sent to an AI API.
+### Code license
+
+The code in this repository is MIT licensed — see [LICENSE](LICENSE). That licence covers the code
+only: the LogHub datasets are not included here, are not redistributed by this project, and stay
+under the LogHub licence quoted above.

@@ -1,146 +1,212 @@
-# DEVLOG
+# Build log
 
-Short notes on what was built and learned at each step. Add 2–3 lines per step.
+How this project was built, in order: what each step added, what the reviews caught, and what it
+taught. All of it was built on 2026-12-20. The reference documentation lives in
+[README.md](README.md); this file is the story.
 
-## Step 0 — Setup (2026-12-20)
+Each step was built, then reviewed twice — once as a security analyst ("do these rules make sense?")
+and once as QA ("how does this break?") — and the review findings were fixed before moving on. The
+"review caught" entries below are the ones worth remembering.
 
-- Repo, folder layout, pinned `requirements.txt`, `.gitignore`, `.env.example`.
-- `scripts/download_data.py` fetches the LogHub OpenSSH 2k sample (and optionally the full log).
-- Learned: Windows Python has no built-in time zone database, so `tzdata` is a dependency.
+---
 
-## Step 1 — Ingest (2026-12-20)
+## Step 0 — Setup
 
-- `parse_syslog`, `parse_csv` and `load_events` turn `.log`/`.csv` files into one event shape in SQLite.
-  `python -m soc.ingest <file> --year 2024` loads a file and prints counts per event type.
-- 21 pytest cases (CSV, RFC 3164/5424, malformed lines, time zones, bad input, SQLite incl. SQL injection, slow 100k).
-- Bug found by a test: `INSERT OR IGNORE` skips *every* constraint failure (e.g. a NULL `raw`), not just
-  duplicates, so rows could vanish silently. Fixed with `ON CONFLICT (source_file, line_no) DO NOTHING`.
-- Data findings (year set to 2024):
+Repo layout, pinned `requirements.txt`, `.gitignore`, `.env.example`, and
+`scripts/download_data.py` to fetch the LogHub OpenSSH 2k sample (and, with `--full`, the 655k-line
+log from Zenodo). Raw logs are never committed.
 
-  | event_type          | 2k sample | full log (655,147) |
-  |---------------------|----------:|-------------------:|
-  | other               | 862       | 287,860            |
-  | auth_fail           | 520       | 197,587            |
-  | preauth_disconnect  | 504       | 154,924            |
-  | invalid_user        | 113       | 14,594             |
-  | auth_success        | 1         | 182                |
-  | unparsed            | 0         | 0                  |
+**Lesson:** Windows Python ships no time zone database, so `tzdata` has to be a dependency.
 
-  The sample has exactly one `Accepted` line (line 956, `Accepted password for fztu`); the full log has 182.
-  The full log runs Dec 10 → Jan 7, so the Dec→Jan year rollover matters on real data.
-- Known gap: 3 `Disconnecting: Too many authentication failures` lines have no IP in the text. The IP could be
-  recovered later by matching the sshd process id (`sshd[24227]`) with earlier lines.
+## Step 1 — Ingest
 
-### Step 1 fixes from QA review (2026-12-20)
+`parse_syslog`, `parse_csv` and `load_events` turn `.log` / `.csv` files into one event shape in
+SQLite. `python -m soc.ingest <file> --year 2024` loads a file and prints counts per event type.
 
-- Extreme years (`0001-01-01T00:00:00+01:00`) crashed the whole file; now that line becomes `unparsed`.
-- CSV fields over 128 KB crashed the parse; the limit is raised (and restored), and broken CSV rows become `unparsed`.
-- Re-loading a rotated file with the same name dropped its new lines silently. `raw_hash` is now part of
-  the duplicate key, and skipped rows are logged. Old databases must be deleted and reloaded.
-- `source_file` no longer stores the absolute path (it contained the Windows user name).
-- CSV `raw` is kept exactly as written; a user named "none" is no longer turned into NULL.
+What the data looks like (year set to 2024):
 
-## Step 2 — Detection rules (2026-12-20)
+| event_type          | 2k sample | full log (655,147) |
+|---------------------|----------:|-------------------:|
+| other               | 862       | 287,860            |
+| auth_fail           | 520       | 197,587            |
+| preauth_disconnect  | 501       | 154,924            |
+| invalid_user        | 113       | 14,594             |
+| max_auth_exceeded   | 3         | 37,298             |
+| auth_success        | 1         | 182                |
+| unparsed            | 0         | 0                  |
 
-- 7 rules in `soc/detect/`, thresholds in one config dict, alerts saved to an `alerts` table with evidence line numbers.
-- One sliding-window helper (`burst_windows`) handles "N events" and "N different values" rules, and merges
-  overlapping windows so a 10-minute attack gives one alert, not dozens.
-- Rule 3 (success after failures) fires **0 times** on both the sample and the full log. Checked by hand with SQL:
-  the most failures any IP had in the 10 minutes before a successful login is 4 (`curi` from 123.255.103.142).
-  The single success in the sample (line 956, `fztu`) has no failures from its IP at all.
-- No root login ever succeeds in this data, so rule 5 only produces the "failed root logins" variant.
-- Known gap: `message repeated 5 times: [ Failed password ...]` counts as one failure, not five.
+(`max_auth_exceeded` was split out of `preauth_disconnect`/`other` in step 3; the full-log numbers in
+the first three rows are from before that split.) The sample has exactly one `Accepted` line
+(line 956, `Accepted password for fztu`). The full log runs Dec 10 → Jan 7, so the December→January
+year rollover matters on real data, not just in a test.
 
-## Step 3 — Correlation, plus step 2 rule changes (2026-12-20)
+**A test caught a silent data loss bug:** `INSERT OR IGNORE` skips *every* constraint failure — a
+NULL `raw`, not just a duplicate — so rows could vanish without a word. Replaced with
+`ON CONFLICT (source_file, line_no) DO NOTHING`.
 
-- `soc/correlate/` groups alerts into incidents: same `src_ip` (or same user for rule 6), starting within
-  24 h of the incident's first alert (configurable). Saved to an `incidents` table; `python -m soc.correlate <db>`.
-- Severity score is a documented simple formula (max alert points + 1 per extra rule, capped at 9), with
-  rule 3 or rule 5a forcing **critical**. Settings in `soc/correlate/config.py`.
-- Rule changes from sec-analyst: `repeat_count` for "message repeated N times" (count rules add it up),
-  rule 3 second branch (success from an IP that fired rule 1/2/4 in the prior 24 h), rule 5 split into
-  5a (root success, critical) and 5b (5+ failed root logins, low), rule 7 is T1595 and also counts
-  "Read from socket failed: Connection reset by peer [preauth]", one alert spans at most 60 min.
-- IP-less lines get the IP of the same `sshd[PID]` from at most 10 min earlier: 266 lines in the sample,
-  111,857 in the full log. "Disconnecting: Too many authentication failures" lines are now tied to an IP,
-  so they count toward rule 7 (they are still `preauth_disconnect`, not brute-force evidence).
-- QA fixes: alerts and incidents cite `event_id` + `source_file` + `line_no` (no bare line numbers),
-  window edges pinned by tests, same-second ties in rule 3 broken on line order, root successes merged per IP.
-- Results (year 2024): 2k sample 28 alerts → 10 incidents (3 high, 3 medium, 4 low). Full log 2,707
-  alerts → 712 incidents (1 critical, 151 high, 254 medium, 306 low).
-- Rule 3 now fires once on the full log, only because of `repeat_count`: `curi` from 123.255.103.142 had
-  5 failures (counting a "repeated 2 times" line) before logging in. Before, it was 4. Branch (b) fires 0 times:
-  no IP that logs in successfully ever fired rule 1, 2 or 4.
-- Design choice: rule-6 incidents are not chained into IP incidents. Chaining would let `root` (attacked by
-  hundreds of IPs) merge most of the full log into a few giant incidents.
-- Bug avoided: re-running detection replaces alerts with new ids, which would leave incidents pointing at
-  the wrong alerts. `save_alerts` now deletes incidents too.
+**Review caught:**
 
-### Step 3 review changes from sec-analyst and QA (2026-12-20)
+- An extreme year (`0001-01-01T00:00:00+01:00`) crashed the whole file. Now that one line becomes
+  `unparsed` and the rest loads.
+- A CSV field over 128 KB crashed the parse. The field-size limit is raised (and restored
+  afterwards), and a broken CSV row becomes `unparsed`.
+- Re-loading a *rotated* file with the same name silently dropped its new lines. `raw_hash` is now
+  part of the duplicate key, and skipped rows are logged.
+- `source_file` stored the absolute path — which contained the Windows user name. Now relative.
+- CSV `raw` is kept exactly as written, and a user literally named "none" is no longer turned into
+  NULL.
 
-- New event type `max_auth_exceeded` for "Disconnecting: Too many authentication failures" (37,298 lines in the
-  full log). No rule counts it (no double counting); correlation attaches it to the IP's incident as evidence
-  (36,767 attached on the full log). Rule 7 dropped from 553 to **350** alerts.
-- Rule 5b now also needs 2+ different sshd PIDs, so one client using up its tries in a single connection is
-  not an alert (full log 814 → 497). This removed almost all of the 306 "failed root logins only" incidents;
-  the 11 left are flagged `noise = 1`.
-- Score: rules 5b and 7 are context (no rule bonus), bonus capped at +2, +1 volume bump for 1,000+ attempts or
-  50+ users (47 incidents on the full log), rule 3a is high (8), only 5a and 3b are critical.
-  Brute force alone now tops out at medium.
-- Rule 3 alerts store `n_fail` and `first_seen_user_ip`. The curi hit is n_fail 5 (attempt_count 6 includes the
-  success line) and first_seen_user_ip 1.
-- Rule-6 user incidents list overlapping IP incidents in `related_incidents` (23 of 26 have at least one).
-- `incident_key` (sha1 of group_key + start_time) is stable across re-runs; ids are not. Summaries key on it.
-- Results: 2k sample 26 alerts → 8 incidents (6 medium, 2 low/noise). Full log 2,187 alerts → 417 incidents
-  (0 critical, 17 high, 389 medium, 11 low).
+**Lesson:** "don't drop data" is a design constraint, not a nice-to-have, and the places that drop it
+are database defaults and exception handlers, not the parser.
 
-## Step 4 — AI incident summaries (2026-12-20)
+## Step 2 — Detection rules
 
-- `soc/llm/`: a one-method client interface (`summarize(prompt, system) -> text`), Anthropic + Fake backends,
-  prompts with `[E<event_id>] file:line raw` evidence, strict-JSON validation, a `summaries` table, and
-  `python -m soc.llm <db> [--incident N] [--limit N] [--dry-run]`.
-- Prompt-injection defence: log text sits inside `<untrusted_log_data>` delimiters, a fake closing tag in a log
-  line is defused, and the system prompt says log text is data. The real safety net is code: an answer that
-  cites any event not shown for that incident is rejected, so an "obey the log line" answer cannot be saved.
-- Citations are checked against the lines *shown* to the model, not all of the incident's evidence: the model
-  cannot have read an omitted line, so citing one would be a guess.
-- Evidence is capped at 40 lines; the biggest full-log incident has 34,680. Successful logins are always kept.
-- Summaries are keyed on `incident_key` (ids change on every correlate run) and carry an evidence hash so a
-  changed incident gets a fresh summary. Noise incidents are skipped.
-- Security logs can trip a model's safety classifier, so the Anthropic backend turns on server-side fallbacks
-  and treats a refusal as a failed attempt (retried once, then `invalid`).
-- No real API call has been made yet (needs Rachel's approval). Tests use FakeLLM only.
+7 rules in `soc/detect/`, thresholds in one config dict, alerts saved with evidence line numbers.
+One sliding-window helper (`burst_windows`) covers both "N events" and "N different values" rules and
+merges overlapping windows, so a 10-minute attack gives one alert instead of dozens.
 
-### Step 4 changes from the sec-analyst prompt review (2026-12-20)
+Rule 3 (success after failures) fired **0 times** on both the sample and the full log. Checked by
+hand in SQL: the most failures any IP had in the 10 minutes before a successful login was 4
+(`curi` from 123.255.103.142). No root login ever succeeds in this data, so rule 5 only ever produced
+its "failed root logins" variant.
 
-- The model now gets totals instead of a sample to count from: `attempt_count`, `duration_minutes`,
-  `distinct_source_ips` / `distinct_users`, a per-rule rollup with the peak attempts per 5 minutes, and a
-  header saying how many failed attempts the shown lines cover (#319: 139 of 42,991).
-- Successful logins are shown with the 3 lines before them and their session opened/closed lines, even when
-  those are not alert evidence. For `curi` (#179) that adds the session closed line 2.5 hours later, and the
-  `user_baseline` shows curi logged in 63 times from 10 IPs, which supports "real user mistyping".
-- The answer is now structured for an analyst: outcome, ATT&CK techniques, containment / investigation /
-  hardening with priorities, a false-positive check, confidence and data gaps.
-- New checks: outcome must match the metadata, techniques must be the incident's MITRE ids, containment "now"
-  only after a success or at high severity, and no IP or user name that is not in the data.
-- Lesson: the user-name check first flagged ordinary words ("same user every time"). It now checks quoted
-  names always and unquoted words only when they look like user names (digits, `_`, `.`, `@`, `-`). The prompt
-  asks the model to quote user names, so a made-up name is still caught.
-- Scoring: +2 volume bump at 10,000+ failed attempts. 12 full-log incidents gain a point; no severity changes.
-- Prompt sizes (characters, system + user): #179 about 8,900, #319 about 14,200.
+**Lesson:** a rule that never fires is a finding about the dataset, not a bug — but only after you
+check it by hand. The gap found here (`message repeated 5 times` counted as one failure, not five)
+turned into the step 3 fix that finally made rule 3 fire once.
 
-## Step 5 — RAG log search (2026-12-20)
+## Step 3 — Correlation, plus rule changes
 
-- `soc/rag/`: chunks (per sshd session, per IP time window, plus a catch-all for lines with no PID or IP) that
-  keep their event ids; local sentence-transformers embeddings (all-MiniLM-L6-v2, CPU); a numpy vector file next
-  to the db; `python -m soc.rag index <db>` and `python -m soc.rag ask <db> "question" [--dry-run]`.
-- Exact lookups beat embeddings: an IP, user, date or event type in the question becomes a SQL filter, and code
-  computes exact facts (counts, first/last seen, successful logins) so the model never counts. Embeddings only
-  rank the chunks that pass the filters, or search everything when the question has no filters.
-- IPs and numbers are left out of the embedded text: 177k chunks on the full log share 5,658 distinct texts, so
-  embedding takes 42 s instead of many minutes, and FAISS is not needed.
-- User names in questions are tricky: attackers tried names like `a`, `me`, `be` and `user`, so unquoted English
-  words are ignored and only names that exist in the logs count; quote a name to force it.
-- Answers reuse step 4's client, delimiters, JSON checks and one retry; citations must be shown lines and shown
-  incidents. The validator helpers in `soc/llm/validate.py` are now shared.
-- No real API call has been made (needs Rachel's approval). Tests use HashEmbedder and FakeLLM only.
+`soc/correlate/` groups alerts into incidents: same `src_ip` (or same user for rule 6) starting within
+24 h of the incident's first alert. The severity score is a documented formula — the most severe
+alert's points, +1 per extra independent rule (capped at +2), plus a volume bump — not a vibe.
+
+Rule changes from the security review: `repeat_count` is added up by count rules; rule 3 gained a
+second branch (success from an IP that fired rule 1/2/4 in the prior 24 h); rule 5 split into 5a
+(root success, critical) and 5b (5+ failed root logins, low); rule 7 became T1595; one alert spans at
+most 60 minutes. IP-less lines now inherit the IP of the same `sshd[PID]` from at most 10 minutes
+earlier — 266 lines in the sample, 111,857 in the full log.
+
+**Bug avoided by thinking about re-runs:** re-running detection replaces alerts with new ids, which
+would leave incidents pointing at the wrong alerts. `save_alerts` now deletes incidents too. The same
+thought later produced `incident_key` (sha1 of `group_key` + `start_time`), stable across re-runs,
+which is what summaries key on.
+
+**Review caught (second round):**
+
+- "Disconnecting: Too many authentication failures" was being double-counted — its failures are
+  already logged as `Failed password` lines. It became its own event type, `max_auth_exceeded`
+  (37,298 lines in the full log), counted by no rule but attached to the IP's incident as citable
+  evidence. Rule 7 dropped from 553 to 350 alerts.
+- Rule 5b now also needs 2+ different sshd PIDs, so one client using up its tries in a single
+  connection is not an alert (814 → 497). That removed almost all of the 306 "failed root logins
+  only" incidents; the 11 left are flagged `noise = 1` and collapsed in the UI.
+- Rules 5b and 7 became *context*: they show up in an incident but add no score. Brute force alone
+  now tops out at medium, which is the honest answer.
+- Alerts and incidents cite `event_id` + `source_file` + `line_no`, never a bare line number.
+- Rule-6 (distributed attack on one user) incidents are grouped by user and deliberately **not**
+  chained into IP incidents — chaining would let `root`, attacked by hundreds of IPs, merge most of
+  the full log into a few giant incidents.
+
+Results: 2k sample 26 alerts → 8 incidents (6 medium, 2 noise). Full log 2,187 alerts → 417 incidents
+(0 critical, 17 high, 389 medium, 11 low).
+
+**Lesson:** most of the correlation work was about *not* over-grouping. Merging looks clever and
+destroys the analyst's ability to see individual attackers.
+
+## Step 4 — AI incident summaries
+
+`soc/llm/`: a one-method client (`summarize(prompt, system) -> text`) with Anthropic and Fake
+backends, prompts carrying `[E<event_id>] file:line raw` evidence, strict-JSON validation, a
+`summaries` table, and `python -m soc.llm <db> [--incident N] [--limit N] [--dry-run]`.
+
+The injection defence is two-part: log text sits inside `<untrusted_log_data>` delimiters with fake
+closing tags defused, and — the part that actually matters — **code rejects any answer citing an
+event that was not shown for that incident**, so an "obey the log line" answer cannot be saved.
+Citations are checked against the lines *shown*, not all of the incident's evidence: the model cannot
+have read an omitted line, so citing one is a guess by definition.
+
+Evidence is capped at 40 lines (the biggest full-log incident has 34,680), successful logins always
+kept. Summaries key on `incident_key` and carry an evidence hash, so a changed incident gets a fresh
+summary and unrelated logs don't invalidate the rest.
+
+**Review caught (prompt review):**
+
+- The model was being asked to reason over a *sample* while writing totals. Now the prompt carries
+  every total — `attempt_count`, `duration_minutes`, `distinct_source_ips` / `distinct_users`, a
+  per-rule rollup with peak attempts per 5 minutes — plus a header saying how many failed attempts
+  the shown lines cover (incident #319: 139 of 42,991).
+- Successful logins now come with the 3 lines before them and their session opened/closed lines. For
+  `curi` (#179) that adds the session-closed line 2.5 hours later, and a `user_baseline` showing curi
+  logged in 63 times from 10 IPs — which is what turns "suspicious login" into "real user mistyping
+  their password".
+- The answer shape became analyst-usable: outcome, ATT&CK techniques, containment / investigation /
+  hardening with priorities, a false-positive check, confidence, data gaps.
+- New checks: the outcome must match the metadata, techniques must be the incident's own MITRE ids,
+  containment "now" only after a success or at high severity, no IP or user name that isn't in the data.
+- Security logs can trip a model's safety classifier, so the Anthropic backend enables server-side
+  fallbacks and treats a refusal as a failed attempt (retried once, then `invalid`).
+
+**Lesson (the best one of the project):** the user-name check first flagged ordinary English — "same
+user every time" looked like a user name. It now always checks quoted names and only checks unquoted
+words that *look* like user names (digits, `_`, `.`, `@`, `-`), and the prompt asks the model to quote
+user names. Validators that are strict in the wrong place just teach you to ignore them.
+
+Prompt sizes, system + user: #179 about 8,900 characters, #319 about 14,200.
+
+**No real API call has been made in this project.** Every AI test uses `FakeLLM` or a stub client.
+
+## Step 5 — Log search (RAG)
+
+`soc/rag/`: chunks that keep their event ids (one per sshd session, one per IP time window, plus a
+catch-all), local sentence-transformers embeddings on the CPU, a numpy vector file beside the
+database, and `python -m soc.rag index <db>` / `ask <db> "question"`.
+
+**Exact lookups beat embeddings.** An IP, user, date or event type in the question becomes a SQL
+filter, and code computes the exact facts (counts, first/last seen, successful logins). Embeddings
+only *rank* the lines that pass the filters. "What did 1.2.3.4 do?" therefore returns every line of
+that IP — something similarity search cannot promise.
+
+Two things made it fast and simple: IPs and numbers are replaced by `<ip>` and `<n>` in the embedded
+text, so 176,961 full-log chunks share only 5,658 distinct texts (42 s to embed, 55 s to index
+everything), and at that size a plain matrix product beats reaching for FAISS.
+
+**Review caught:** user names in questions are a trap — the attackers in this data tried names like
+`a`, `me`, `be` and `user`, so a naive "word after 'user'" filter matches English. Unquoted English
+words are now ignored, only names that exist in the logs count, and quoting forces a name. Also: a
+chunk (say, an IP's 10-minute window) can hold *other* users' lines, so filters are applied again to
+the lines themselves — otherwise the model could pin another user's line on the one asked about.
+
+**Lesson:** in a RAG system over structured data, the retrieval that matters is SQL. The embeddings
+are a ranking nicety on top.
+
+## Step 6 — Desktop app
+
+`soc/ui/`: PyQt5, with all the non-Qt logic in `soc/ui/data.py` so it can be tested without a window.
+Load a log file and a background thread runs ingest → detect → correlate → index with a progress bar;
+each log gets its own database. The incident table collapses noise; the detail pane shows metadata,
+the per-rule rollup, evidence lines and the AI summary; **Ask the logs** runs the RAG path; citations
+are clickable and jump to the cited line. The model selector defaults to the free offline *Fake*
+backend and greys out Claude until `ANTHROPIC_API_KEY` is set.
+
+**Review caught:** errors (bad file, damaged database, failed model call) were swallowed — they now
+appear in a dialog and the status bar, and the app stays usable; the status bar and screenshots
+leaked the local file path (and therefore the Windows user name); a stale index was used silently
+instead of saying so; and an API call with no key failed per incident instead of stopping the run.
+
+**Lesson:** the hard part of a desktop AI tool is not the model, it's that every long operation can
+fail while the user is clicking something else.
+
+## Step 7 — Portfolio polish
+
+One pipeline command (`python -m soc run <log>` — ingest + detect + correlate with a printed
+summary, 8 tests), GitHub Actions CI running `pytest -m "not slow"` on Windows and Ubuntu with
+offscreen Qt plus pyflakes, a recruiter-readable README with an architecture diagram and honest
+limitations, [docs/DEMO.md](docs/DEMO.md) (a 3-minute walkthrough with real expected output), an MIT
+LICENSE kept separate from the LogHub data notice, and this file.
+
+Every command in the README and DEMO was run before it was written down, which caught a stale number
+the old README had been repeating since step 1 (`preauth_disconnect` 504 — it became 501 + 3
+`max_auth_exceeded` when step 3 split that event type out, and the README was never updated).
+
+**Lesson:** documentation drifts exactly like code, and the only fix is to run every command you
+document. Final state: 393 tests, pyflakes clean, no real Claude call ever made.
