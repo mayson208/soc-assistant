@@ -4,6 +4,7 @@ numpy==2.4.3
 pandas==3.1.2
 python-dotenv==1.2.2
 requests==2.32.5
+sentence-transformers==6.3.0  # local embeddings for log search (pulls in torch; CPU is enough)
 tzdata==2026.6  # time zone database; Windows has none built in
 
 # Testing

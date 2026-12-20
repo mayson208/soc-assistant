@@ -5,8 +5,10 @@
 data/samples/*
 !data/samples/.gitkeep
 
-# Databases
+# Databases and search index vectors (step 5)
 *.db
+*.rag.npz
+*.rag.npz.tmp
 *.sqlite
 *.sqlite3
 
