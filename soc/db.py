@@ -26,6 +26,23 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events (src_ip);
 CREATE INDEX IF NOT EXISTS idx_events_event_type ON events (event_type);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id           INTEGER PRIMARY KEY,
+    rule         TEXT NOT NULL,     -- e.g. ssh_brute_force
+    mitre        TEXT NOT NULL,     -- MITRE ATT&CK technique id(s)
+    severity     TEXT NOT NULL,     -- low, medium or high
+    src_ip       TEXT,
+    user         TEXT,
+    window_start TEXT NOT NULL,     -- ISO 8601 UTC, first evidence event
+    window_end   TEXT NOT NULL,     -- ISO 8601 UTC, last evidence event
+    event_count  INTEGER NOT NULL,
+    line_nos     TEXT NOT NULL,     -- JSON list of evidence line numbers
+    event_ids    TEXT NOT NULL,     -- JSON list of evidence events.id (unique across files)
+    description  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts (rule);
+CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts (src_ip);
 """
 
 
