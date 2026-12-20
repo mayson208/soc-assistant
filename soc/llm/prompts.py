@@ -45,20 +45,24 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 RULE_EXPLANATIONS: dict[str, str] = {
     "ssh_brute_force": "One IP failed 10 or more logins within 5 minutes (password guessing).",
     "password_spraying": "One IP failed logins against 5 or more different user names within 10 minutes.",
-    "success_after_failures": ("A login succeeded from an IP that had 5+ failures in the 10 minutes before, "
-                               "or that fired a brute-force/spraying/enumeration rule in the 24 hours before. "
-                               "The attacker may have got in."),
+    "success_after_failures": ("A login succeeded from an IP that either had 5+ failed logins in the 10 minutes "
+                               "before (rule 3a, high: could be an attacker who guessed right, or a person "
+                               "mistyping), or fired a brute-force, spraying or enumeration rule in the 24 hours "
+                               "before (rule 3b, critical: a known attacker got in)."),
     "invalid_user_enumeration": "One IP tried 5 or more user names that do not exist within 10 minutes.",
-    "root_login_success": "Someone logged in as root (full administrator).",
-    "root_login_attempt": "One IP failed 5 or more root logins within 10 minutes.",
+    "root_login_success": "Someone logged in as root (full administrator). Critical.",
+    "root_login_attempt": ("One IP failed 5 or more root logins within 10 minutes. Context only: very common "
+                           "background noise on internet-facing servers."),
     "distributed_attack_on_user": "5 or more different IPs failed logins against one user within 30 minutes.",
-    "preauth_disconnect_flood": "One IP dropped 20 or more connections before logging in within 5 minutes (scanning).",
+    "preauth_disconnect_flood": ("One IP dropped 20 or more connections before logging in within 5 minutes "
+                                 "(scanning). Context only."),
 }
 
-SCORING_NOTE = ("Score 1-10 from fixed rules, not from you: points of the most severe alert "
-                "(low 2, medium 4, high 7) plus 1 per extra different rule (max +3), capped at 9. "
-                "A login success after failures or a successful root login makes it critical (10). "
-                "Labels: 1-3 low, 4-6 medium, 7-9 high, 10 critical.")
+SCORING_NOTE = ("Score 1-10 from fixed rules, not from you. Any critical alert (root logged in, or a known "
+                "attacker logged in) makes it 10. Otherwise: points of the most severe alert (low 2, medium 4, "
+                "high 8), plus 1 per extra independent rule (max +2; failed root logins and disconnect floods "
+                "are context and add nothing), plus 1 if volume_bump is true (1,000+ failed attempts or 50+ "
+                "user names), capped at 9. Labels: 1-3 low, 4-6 medium, 7-9 high, 10 critical.")
 
 ANSWER_SCHEMA = """{
   "title": "short headline, under 100 characters",
@@ -225,6 +229,8 @@ def incident_metadata(incident: Incident, lines: list[EvidenceLine], alerts: lis
         "start_time_utc": incident.start_time,
         "end_time_utc": incident.end_time,
         "grouped_on": incident.group_key,
+        "volume_bump": bool(getattr(incident, "volume_bump", False)),
+        "related_incidents": len(getattr(incident, "related_incidents", []) or []),
         "rules_fired": [{"rule": rule, "meaning": RULE_EXPLANATIONS.get(rule, "")} for rule in incident.rules],
         "mitre_attack": incident.mitre,
         "source_ips": _capped(incident.src_ips),

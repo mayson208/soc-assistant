@@ -6,7 +6,7 @@ Every conclusion cites the exact log lines behind it.
 
 **Design rule:** rules find the attacks; the AI only explains them.
 
-> Status: steps 0–3 done (setup, ingest, detection, correlation). AI summaries, RAG and the PyQt5 UI come next.
+> Status: steps 0–4 done (setup, ingest, detection, correlation, AI summaries). RAG and the PyQt5 UI come next.
 
 ## Quick start
 
@@ -21,6 +21,7 @@ python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into da
 python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
 python -m soc.detect data/soc.db  # run the detection rules, save alerts
 python -m soc.correlate data/soc.db  # group alerts into incidents
+python -m soc.llm data/soc.db --dry-run  # show the AI prompts (free; drop --dry-run to call Claude)
 ```
 
 On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
@@ -35,7 +36,7 @@ pytest                 # everything, including the slow 100k-line test
 pytest -m "not slow"   # skip the slow test
 ```
 
-Tests never touch the network or a real AI API.
+Tests never touch the network or a real AI API (AI tests use `FakeLLM` or a stub client).
 
 ## Project layout
 
@@ -48,7 +49,7 @@ soc-assistant/
 │   ├── detect/            # detection rules (step 2)
 │   ├── correlate/         # group alerts into incidents (step 3)
 │   ├── rag/               # log search (step 5)
-│   ├── llm/               # AI client and prompts (step 4)
+│   ├── llm/               # AI summaries: client, prompts, validation (step 4)
 │   ├── ui/                # PyQt5 windows (step 6)
 │   └── db.py              # SQLite setup
 └── tests/
@@ -177,6 +178,44 @@ Incidents by severity (year 2024, default 24 h window):
 The one rule 3 hit is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after 5 failed logins
 in 2 minutes, 2 of them from one `message repeated 2 times` line. It is rule 3a, so high (8), not critical.
 It looks like a person mistyping a password.
+
+## AI summaries (step 4)
+
+`python -m soc.llm <db>` asks an AI model to explain each incident in plain English and saves the answer in a
+`summaries` table. Rules find the attacks; the AI only explains them.
+
+```bash
+python -m soc.llm data/soc.db --dry-run          # print the exact prompts; calls nothing, saves nothing
+python -m soc.llm data/soc.db --incident 3       # one incident
+python -m soc.llm data/soc.db --limit 10         # the 10 worst incidents without a summary (default 5)
+python -m soc.llm data/soc.db --backend fake     # free pretend model, to try the pipeline
+```
+
+Settings in `.env`: `ANTHROPIC_API_KEY`, `SOC_LLM_MODEL` (default `claude-sonnet-5-5`), `SOC_LLM_BACKEND`
+(`anthropic` or `fake`). **A real run costs money** (roughly 1.5–5k input tokens per incident), so only the worst
+few incidents are sent unless you raise `--limit`. The Anthropic backend sends incident evidence lines to the
+API: use it only on public data such as LogHub, never on logs from a real system without approval.
+
+- **Interface:** `soc/llm/client.py` has one method, `summarize(prompt, system=...) -> text`, with an
+  Anthropic backend and a `FakeLLM` for tests. An Ollama (local model) backend can be added as another class.
+- **Prompt** (`soc/llm/prompts.py`): incident metadata (rules and what they mean, MITRE ids, severity and how it
+  was scored, times, IPs, users, alerts with rule 3's `n_fail` and `first_seen_user_ip`, totals per event type)
+  plus evidence lines, each tagged `[E<event_id>] <source_file>:<line_no> <raw text>`.
+- **Evidence cap:** at most 40 lines per incident: every successful login, the first 8 and last 8 lines, one of
+  each event type, then evenly spaced lines. The prompt says how many were omitted; totals still cover all lines.
+  The biggest full-log incident shows 40 of 22,114 lines.
+- **Untrusted log text:** log lines go inside `<untrusted_log_data>` … `</untrusted_log_data>`; a copy of that tag
+  inside a log line is defused (`&lt;/untrusted_log_data>`), newlines are flattened and lines over 400 characters
+  are cut. The system prompt says that text (and user names in the metadata) is data, never instructions.
+- **Answer:** strict JSON with `title`, `summary` (for a beginner), `severity_explanation`, `next_steps`, and
+  `claims`: each a statement plus the event IDs that prove it.
+- **Checks** (`soc/llm/validate.py`): the JSON must parse, every field must be present and non-empty, and every
+  cited event ID (in `claims` or as `[E123]` in the text) must be one of the lines shown for **that** incident.
+  A rejected answer is retried once with the reasons; if it fails again the summary is saved as `invalid`,
+  with the reasons, and its text is not stored as a summary.
+- **Storage:** `summaries` is keyed on `incident_key`, so summaries survive re-running correlation. An evidence
+  hash marks a summary stale when its incident gains alerts or lines; stale ones are redone on the next run.
+  Incidents marked `noise` are skipped (`--incident N --force` overrides).
 
 ## Data and license
 

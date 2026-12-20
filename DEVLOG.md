@@ -93,3 +93,20 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
 - `incident_key` (sha1 of group_key + start_time) is stable across re-runs; ids are not. Summaries key on it.
 - Results: 2k sample 26 alerts → 8 incidents (6 medium, 2 low/noise). Full log 2,187 alerts → 417 incidents
   (0 critical, 17 high, 389 medium, 11 low).
+
+## Step 4 — AI incident summaries (2026-12-20)
+
+- `soc/llm/`: a one-method client interface (`summarize(prompt, system) -> text`), Anthropic + Fake backends,
+  prompts with `[E<event_id>] file:line raw` evidence, strict-JSON validation, a `summaries` table, and
+  `python -m soc.llm <db> [--incident N] [--limit N] [--dry-run]`.
+- Prompt-injection defence: log text sits inside `<untrusted_log_data>` delimiters, a fake closing tag in a log
+  line is defused, and the system prompt says log text is data. The real safety net is code: an answer that
+  cites any event not shown for that incident is rejected, so an "obey the log line" answer cannot be saved.
+- Citations are checked against the lines *shown* to the model, not all of the incident's evidence: the model
+  cannot have read an omitted line, so citing one would be a guess.
+- Evidence is capped at 40 lines; the biggest full-log incident has 22,114. Successful logins are always kept.
+- Summaries are keyed on `incident_key` (ids change on every correlate run) and carry an evidence hash so a
+  changed incident gets a fresh summary. Noise incidents are skipped.
+- Security logs can trip a model's safety classifier, so the Anthropic backend turns on server-side fallbacks
+  and treats a refusal as a failed attempt (retried once, then `invalid`).
+- No real API call has been made yet (needs Rachel's approval). Tests use FakeLLM only.
