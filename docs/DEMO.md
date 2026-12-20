@@ -32,7 +32,9 @@ Already have OpenSSH_2k.log, skipping.
 python -m soc run data/samples/OpenSSH_2k.log --year 2024 --db data/demo.db
 ```
 
-Classic syslog has no year, so you pass one in. Expected output:
+Classic syslog has no year, so you pass one in. Ingest also writes two INFO lines to stderr
+(`266 lines got their IP from an earlier line of the same sshd process` and
+`2000 entries, 0 unparsed, 0 blank lines skipped`). Expected output on stdout:
 
 ```
 [1/3] Reading data/samples/OpenSSH_2k.log ...
