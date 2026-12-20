@@ -22,10 +22,11 @@ from dotenv import load_dotenv
 
 from soc.db import connect
 from soc.llm.client import BACKENDS, LLMError, make_client
+from soc.llm.prompts import clean_raw, terminal_safe
 from soc.rag.ask import AskResult, ask
 from soc.rag.embed import DEFAULT_EMBEDDER, make_embedder
 from soc.rag.index import RagIndexError, build_index, load_index, vectors_path_for
-from soc.rag.search import EVENT_TYPES, Filters, find_dates, find_ips
+from soc.rag.search import EVENT_TYPES, Filters, find_ips
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,25 +87,13 @@ def _index(conn, args, vectors: Path) -> int:
     return 0
 
 
-def _day_or_time(value: str | None, end: bool) -> str | None:
-    """2024-12-20 -> start or end of that day; a full time is kept as given."""
-    if value is None:
-        return None
-    if len(value) == 10:
-        since, until = find_dates(value)
-        if since is None:
-            raise ValueError(f"Not a date: {value!r}")
-        return until if end else since
-    return value
-
-
 def _ask(conn, args, vectors: Path, parser) -> int:
     bad_ips = [ip for ip in args.ip if find_ips(ip) != [ip]]
     if bad_ips:
         parser.error(f"not a valid IP address: {', '.join(bad_ips)}")
     try:
-        filters = Filters(ips=args.ip, users=args.user, since=_day_or_time(args.since, False),
-                          until=_day_or_time(args.until, True), event_types=args.types)
+        filters = Filters(ips=args.ip, users=args.user, since=args.since, until=args.until,
+                          event_types=args.types)
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -133,42 +122,46 @@ def _ask(conn, args, vectors: Path, parser) -> int:
 
 def _print_result(result: AskResult) -> int:
     r = result.retrieval
-    print(f"Filters: {r.filters.describe() or 'none (search by meaning only)'}")
+    print(terminal_safe(f"Filters: {r.filters.describe() or 'none (search by meaning only)'}"))
     for note in r.notes:
         print(f"Note: {note}")
+    extra = f" (+{r.context_lines} context)" if r.context_lines else ""
+    left_out = f", {r.filtered_out} chunk lines outside the filters left out" if r.filtered_out else ""
     print(f"Found {r.candidate_chunks:,} matching chunks; showing {len(r.chunks)} chunks, "
-          f"{len(r.lines)} of {r.candidate_lines} lines; {r.incidents_total} matching incident(s).")
+          f"{len(r.lines) - r.context_lines} of {r.candidate_lines} matching lines{extra}{left_out}; "
+          f"{r.incidents_total} matching incident(s).")
     if result.status == "no_data":
         print(result.answer.answer)
         return 0
     if result.status == "dry_run":
         print(f"\n===== SYSTEM PROMPT =====\n{result.prompt.system}")
         print(f"\n===== USER PROMPT (~{len(result.prompt.system) + len(result.prompt.user):,} characters) =====")
-        print(result.prompt.user)
+        print(terminal_safe(result.prompt.user))
         return 0
     if not result.valid:
-        print(f"INVALID answer after {result.attempts} call(s) to {result.model}: {'; '.join(result.errors)}")
+        print(f"INVALID answer after {result.attempts} call(s) to {result.model}: "
+              f"{terminal_safe('; '.join(result.errors))}")
         return 2
     answer = result.answer
     lines = {line.event_id: line for line in r.lines}
-    print(f"\nAnswer ({result.model}, {result.attempts} call(s)):\n{answer.answer}")
+    print(f"\nAnswer ({result.model}, {result.attempts} call(s)):\n{terminal_safe(answer.answer)}")
     if answer.claims:
         print("\nEvidence:")
         for claim in answer.claims:
-            print(f"- {claim['text']}")
+            print(f"- {terminal_safe(claim['text'])}")
             for event_id in claim["event_ids"]:
                 line = lines[event_id]
-                print(f"    [E{event_id}] {line.source_file}:{line.line_no} {line.raw.splitlines()[0]}")
+                print(f"    [E{event_id}] {terminal_safe(line.source_file)}:{line.line_no} {clean_raw(line.raw)}")
     if answer.incident_ids:
         by_id = {inc["incident_id"]: inc for inc in r.incidents}
         print("\nIncidents:")
         for inc_id in answer.incident_ids:
             inc = by_id[inc_id]
-            print(f"- #{inc_id} [{inc['severity']} {inc['score']}] {inc['title']}")
+            print(f"- #{inc_id} [{inc['severity']} {inc['score']}] {terminal_safe(inc['title'])}")
     if answer.next_steps:
         print("\nNext steps:")
         for step in answer.next_steps:
-            print(f"- {step}")
+            print(f"- {terminal_safe(step)}")
     return 0
 
 

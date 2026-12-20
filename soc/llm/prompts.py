@@ -54,7 +54,10 @@ META_OPEN, META_CLOSE = "<incident_metadata>", "</incident_metadata>"
 
 # Any text that looks like one of our delimiters, e.g. "</untrusted_log_data>".
 _DELIMITER = re.compile(r"<(\s*/?\s*)(untrusted_log_data|incident_metadata)", re.IGNORECASE)
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# Control characters, including C1 controls (U+0080-U+009F, e.g. NEL) and the Unicode line and
+# paragraph separators, which can make one log line look like several (to a model or a terminal).
+# Newline and tab are not here: clean_raw turns them into "\\n" and a space itself.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
 # Plain-English meaning of each detection rule, so the model explains it correctly.
 RULE_EXPLANATIONS: dict[str, str] = {
@@ -424,6 +427,14 @@ def clean_raw(raw: str, limit: int = MAX_RAW_CHARS) -> str:
     if len(text) > limit:
         text = text[:limit] + f" ...[cut {len(text) - limit} chars]"
     return defuse(text)
+
+
+def terminal_safe(text: str) -> str:
+    """Text made safe to print: control characters (e.g. ANSI escapes from a log line) become "?".
+
+    Newlines and tabs are kept, so a model's multi-line answer still prints as written.
+    """
+    return _CONTROL.sub("?", str(text))
 
 
 def format_line(line: EvidenceLine) -> str:

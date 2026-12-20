@@ -282,10 +282,17 @@ python -m soc.rag ask data/soc.db "what happened?" --ip 1.2.3.4 --user root --si
   user") in the question become SQL filters; `--ip/--user/--since/--until/--type` add more. "What did
   1.2.3.4 do?" therefore finds every line of 1.2.3.4, which embeddings alone cannot promise. Code then computes
   exact **facts** over all matching lines (counts per event type, first/last seen, users, IPs, successful logins).
-  If an event-type word matches nothing, that filter is dropped and the prompt says so.
+  If an event-type word matches nothing, that filter is dropped and the prompt says so. `--since`/`--until`
+  take any ISO 8601 date or time (`2024-12-20`, `2024-12-20T17:00:00Z`, `2024-12-20 18:00+01:00`); they are
+  converted to UTC before comparing, a time with no zone is UTC, and a bare `--until` date means the end of that day.
 - **Ranking:** the matching chunks (all chunks, if the question has no filters) are ranked by similarity to the
   question; at most 2 chunks per identical text, chunks whose lines are already shown are skipped, and chunks
   with a successful login are always added. Up to 8 chunks and 60 lines are shown (successful logins kept first).
+- **Only lines that match the filters are shown.** Filters pick the chunks, but a chunk (say, an IP's 10-minute
+  window) can hold other users' lines, other event types or the next day's lines; those are left out, so the
+  model cannot pin another user's line on the one asked about. The one exception: lines of the same sshd
+  connection that fail an IP or user filter only because they carry no IP or user (e.g. "session opened") are
+  added as `(context: same connection, no IP/user)` when there is room and no event-type filter.
 - **Incidents:** incidents for the filtered IPs/users/dates (or, with no filters, for the shown chunks' IPs and
   times) are listed with their rule-based severity, worst first, at most 5.
 - **Answer:** same client, delimiters and checks as step 4. The question, metadata and log lines sit in
@@ -298,8 +305,12 @@ python -m soc.rag ask data/soc.db "what happened?" --ip 1.2.3.4 --user root --si
 On the full log (655,147 events): 176,961 chunks (157,142 session, 19,819 ip_window), 5,658 distinct texts.
 Indexing took **55 s** on a laptop CPU (chunking 11 s, embedding 42 s, saving 2 s); the vectors file is 8.7 MB.
 A question takes 0.01–0.3 s to search after the model loads (~5 s). "What did 123.255.103.142 do?" finds all 21
-lines of that IP (5 successful logins of `curi`, 8 failed attempts) plus 3 lines of the same connections that
-carry no IP, and incident #179 (rule 3a, high).
+lines of that IP (5 successful logins of `curi`, 8 failed attempts) plus 3 context lines of the same connections
+that carry no IP, and incident #179 (rule 3a, high).
+
+With no API key, `python -m soc.llm` and `python -m soc.rag ask` print one line ("No Anthropic API key found...")
+and exit with code 1. Log text and model answers printed to the terminal have control characters (such as ANSI
+escapes an attacker could put in a log line) replaced by `?`.
 
 ## Desktop app (step 6)
 

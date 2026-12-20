@@ -28,6 +28,15 @@ class LLMError(RuntimeError):
     """The model could not give an answer (network, auth, refusal, empty reply...)."""
 
 
+MISSING_KEY_MESSAGE = ("No Anthropic API key found. Put ANTHROPIC_API_KEY=... in .env (see .env.example), "
+                       "or use --dry-run or --backend fake to try it for free.")
+
+
+def has_api_credentials() -> bool:
+    """True if the environment holds a non-empty ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN."""
+    return any((os.getenv(name) or "").strip() for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
+
+
 class LLMClient(Protocol):
     """Anything that can turn a prompt into text."""
 
@@ -52,9 +61,13 @@ class AnthropicLLM:
         self.max_tokens = max_tokens
         self.name = f"anthropic:{self.model}"
         if client is None:
+            # Without a key the SDK only fails on the first request, with a TypeError and a
+            # stack trace. Check up front so the user gets one clear sentence instead.
+            if not (api_key or "").strip() and not has_api_credentials():
+                raise LLMError(MISSING_KEY_MESSAGE)
             import anthropic  # imported here so tests and --dry-run never need it
 
-            # With no api_key the SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile).
+            # With no api_key the SDK reads ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).
             client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
         self._client = client
 
@@ -82,6 +95,13 @@ class AnthropicLLM:
             raise LLMError(f"Anthropic API error {exc.status_code}: {exc.message}") from exc
         except anthropic.APIConnectionError as exc:
             raise LLMError("Could not reach the Anthropic API. Check the internet connection.") from exc
+        except TypeError as exc:
+            # The SDK raises TypeError("Could not resolve authentication method...") when no key reaches it.
+            if "authentication" in str(exc).lower():
+                raise LLMError(MISSING_KEY_MESSAGE) from exc
+            raise
+        except anthropic.AnthropicError as exc:
+            raise LLMError(f"Anthropic API error: {exc}") from exc
 
         if response.stop_reason == "refusal":
             raise LLMError("The model declined to answer (refusal).")

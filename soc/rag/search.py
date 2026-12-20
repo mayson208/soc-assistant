@@ -23,6 +23,7 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -65,6 +66,37 @@ _NOT_USERS = {"names", "name", "accounts", "account", "logged", "log", "login", 
               "user", "users", "me", "be", "two", "one", "you", "we", "them", "there", "what", "now"}
 
 
+_DAY_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def to_utc_timestamp(value: str | None, end_of_day: bool = False) -> str | None:
+    """Any ISO 8601 date or time -> the stored form ``2024-12-10T06:55:46.000Z`` (UTC).
+
+    Stored timestamps are compared as text, so ``2024-12-10T23:59:59Z``, ``2024-12-11T01:00:00+01:00`` and
+    ``2024-12-10 23:59`` must be converted first. A time with no zone is UTC (as in ingest).
+    A bare date means the start of that day, or its last millisecond with ``end_of_day``.
+    Raises ValueError for anything that is not a date or time.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if _DAY_ONLY.match(text):
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"Not a valid date: {value!r}") from None
+        return f"{text}T23:59:59.999Z" if end_of_day else f"{text}T00:00:00.000Z"
+    try:
+        moment = datetime.fromisoformat(text.replace("z", "Z"))
+    except ValueError:
+        raise ValueError(f"Not a date or time: {value!r}. Use ISO 8601, e.g. 2024-12-20 or "
+                         "2024-12-20T17:00:00Z") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    return moment.isoformat(timespec="milliseconds") + "Z"
+
+
 @dataclass
 class Filters:
     """Exact filters for a search. Empty lists / None mean "any"."""
@@ -74,6 +106,11 @@ class Filters:
     since: str | None = None        # ISO 8601 UTC, inclusive
     until: str | None = None        # ISO 8601 UTC, inclusive
     event_types: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        # Times are compared as text in SQL, so they must have exactly the stored shape.
+        self.since = to_utc_timestamp(self.since, end_of_day=False)
+        self.until = to_utc_timestamp(self.until, end_of_day=True)
 
     def has_entity(self) -> bool:
         """True if the filters name an IP, a user or a time range."""
@@ -314,9 +351,64 @@ def load_lines(conn: sqlite3.Connection, event_ids: list[int]) -> list[EvidenceL
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         lines += [EvidenceLine(*row) for row in conn.execute(
-            "SELECT id, source_file, line_no, timestamp, event_type, raw, repeat_count FROM events "
-            f"WHERE id IN ({', '.join('?' for _ in chunk)}) ORDER BY id", chunk)]
+            "SELECT id, source_file, line_no, timestamp, event_type, raw, repeat_count, src_ip, user, pid "
+            f"FROM events WHERE id IN ({', '.join('?' for _ in chunk)}) ORDER BY id", chunk)]
     return lines
+
+
+def matching_ids(conn: sqlite3.Connection, event_ids: list[int], filters: Filters) -> set[int]:
+    """The events among ``event_ids`` that match every filter."""
+    where, params = filters.where()
+    ids = sorted(set(event_ids))
+    found: set[int] = set()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        found.update(row[0] for row in conn.execute(
+            f"SELECT id FROM events WHERE id IN ({', '.join('?' for _ in chunk)}) AND {where}", chunk + params))
+    return found
+
+
+def is_context_line(line: EvidenceLine, filters: Filters) -> bool:
+    """A line that fails the filters only because it carries no IP / user (e.g. "session opened").
+
+    Such lines are shown as context when they belong to the same sshd connection as a
+    matching line. With an event-type filter no context is added: the analyst asked
+    for those event types only.
+    """
+    if filters.event_types or line.pid is None or not line.timestamp:
+        return False
+    if filters.ips and line.src_ip is not None:
+        return False
+    if filters.users and line.user is not None:
+        return False
+    if filters.since and line.timestamp < filters.since:
+        return False
+    if filters.until and line.timestamp > filters.until:
+        return False
+    return True
+
+
+def select_filtered_lines(conn: sqlite3.Connection, lines: list[EvidenceLine], filters: Filters,
+                          max_lines: int) -> tuple[list[EvidenceLine], int, int]:
+    """Lines to show: those matching the filters, plus same-connection context lines if room is left.
+
+    Whole chunks are found by the filters, but a chunk (say, an IP's 10-minute window)
+    can hold lines of other users, other event types or the next day. Those must not
+    be shown, or the model could pin another user's line on the filtered one.
+    Returns (shown lines, matching lines before the cap, lines left out for not matching).
+    """
+    if filters.is_empty():
+        return select_lines(lines, max_lines), len(lines), 0
+    keep = matching_ids(conn, [line.event_id for line in lines], filters)
+    matching = [line for line in lines if line.event_id in keep]
+    shown = select_lines(matching, max_lines)
+    sessions = {(line.source_file, line.pid) for line in shown if line.pid is not None}
+    room = max_lines - len(shown)
+    context = [replace(line, context=True) for line in lines
+               if line.event_id not in keep and (line.source_file, line.pid) in sessions
+               and is_context_line(line, filters)][:max(room, 0)]
+    shown = sorted(shown + context, key=lambda line: (line.source_file, line.line_no, line.event_id))
+    return shown, len(matching), len(lines) - len(matching) - len(context)
 
 
 def _has_incidents_table(conn: sqlite3.Connection) -> bool:
@@ -371,11 +463,17 @@ class Retrieval:
     facts: dict | None                       # exact SQL facts (None when the question has no filters)
     chunks: list[ChunkHit]
     lines: list[EvidenceLine]                # lines shown to the model
-    candidate_lines: int                     # lines in the chosen chunks before the cap
+    candidate_lines: int                     # lines in the chosen chunks that match the filters, before the cap
     candidate_chunks: int
     incidents: list[dict]
     incidents_total: int
     notes: list[str] = field(default_factory=list)
+    filtered_out: int = 0                    # lines of the chosen chunks left out because they fail the filters
+
+    @property
+    def context_lines(self) -> int:
+        """Shown lines that fail the filters only for lacking an IP/user (same connection as a match)."""
+        return sum(1 for line in self.lines if line.context)
 
     @property
     def shown_ids(self) -> list[int]:
@@ -424,8 +522,7 @@ def retrieve(index: RagIndex, embedder: Embedder, question: str, filters: Filter
     event_ids = [event_id for hit in hits for event_id in hit.event_ids]
     if facts:
         event_ids += [s["event_id"] for s in facts["successful_logins"]["listed"]]
-    all_lines = load_lines(conn, event_ids)
-    shown = select_lines(all_lines, max_lines)
+    shown, n_matching, filtered_out = select_filtered_lines(conn, load_lines(conn, event_ids), filters, max_lines)
     incidents, incidents_total = matching_incidents(conn, filters, hits)
-    return Retrieval(question, filters, facts, hits, shown, len(all_lines), len(candidates), incidents,
-                     incidents_total, notes)
+    return Retrieval(question, filters, facts, hits, shown, n_matching, len(candidates), incidents,
+                     incidents_total, notes, filtered_out)

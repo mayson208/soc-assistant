@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 import numpy as np
@@ -22,7 +23,7 @@ from soc.rag.__main__ import main as rag_main
 from soc.rag.ask import META_CLOSE, QUESTION_CLOSE, compact_json
 from soc.rag.chunks import MAX_CHUNK_LINES, EventRow, load_event_rows, message_template
 from soc.rag.embed import SentenceTransformerEmbedder
-from soc.rag.search import find_dates, find_event_types, find_ips, find_users, rank_chunks
+from soc.rag.search import find_dates, find_event_types, find_ips, find_users, rank_chunks, to_utc_timestamp
 from tests.conftest import FIXTURES, make_event
 
 ATTACKER = "203.0.113.50"  # attack_scenario.log: 6 failed root logins, then a root login succeeds
@@ -297,6 +298,150 @@ def test_shown_lines_are_capped(conn):
     index = scenario_db(conn, "attack_scenario.log", "multi_stage_attack.log")
     result = retrieve(index, HashEmbedder(), "failed password", max_lines=5)
     assert len(result.lines) == 5 and result.candidate_lines > 5
+
+
+# ---------- shown lines obey the filters (review of 284b024, must-fix 2) ----------
+
+def test_user_filter_shows_no_other_users_lines(conn):
+    index = scenario_db(conn, "attack_scenario.log", "multi_stage_attack.log")
+    result = retrieve(index, HashEmbedder(), "what happened?", Filters(users=["admin"]))
+    users = {r[0]: r[1] for r in conn.execute("SELECT id, user FROM events")}
+    assert result.lines and result.filtered_out > 0  # the chosen chunks did hold other users' lines
+    for line in result.lines:
+        assert users[line.event_id] == "admin" or (line.context and users[line.event_id] is None)
+
+
+def test_type_filter_shows_only_that_type(conn):
+    index = scenario_db(conn, "attack_scenario.log", "multi_stage_attack.log", "success_branches.log")
+    result = retrieve(index, HashEmbedder(), "Did anyone log in successfully?")
+    assert result.filters.event_types == ["auth_success"]
+    assert result.lines and {line.event_type for line in result.lines} == {"auth_success"}
+    assert result.context_lines == 0
+
+
+def test_date_filter_shows_no_lines_from_other_days(conn):
+    index = scenario_db(conn, "multi_stage_attack.log")
+    result = retrieve(index, HashEmbedder(), "What happened on 2024-12-10?")
+    assert result.lines and all(line.timestamp.startswith("2024-12-10") for line in result.lines)
+    result = retrieve(index, HashEmbedder(), "what happened?", Filters(since="2024-12-11"))
+    assert result.lines and all(line.timestamp >= "2024-12-11" for line in result.lines)
+
+
+def test_chunk_crossing_midnight_shows_only_the_asked_day(conn):
+    times = ["2024-12-10T23:58:00.000Z", "2024-12-10T23:59:30.000Z", "2024-12-11T00:00:30.000Z",
+             "2024-12-11T00:02:00.000Z"]
+    load_events(conn, [make_event(i, timestamp=t, src_ip="192.0.2.20", pid=100 + i, raw=f"Failed password {i}")
+                       for i, t in enumerate(times, start=1)])
+    index, _ = build_index(conn, HashEmbedder(), None)
+    assert any(c.kind == "ip_window" for c in build_chunks(load_event_rows(conn)))  # one window spans midnight
+    result = retrieve(index, HashEmbedder(), "What happened on 2024-12-10?")
+    assert result.shown_ids == [1, 2] and result.facts["matching_log_lines"] == 2 and result.filtered_out == 2
+
+
+def session_events():
+    """One sshd connection (pid 42) where two lines carry no IP, plus another user's line from the same IP."""
+    ip = "198.51.100.7"
+    return ip, [
+        make_event(1, src_ip=None, user="curi", event_type="other", pid=42, host="h",
+                   raw="Dec 20 17:24:44 h sshd[42]: pam_unix(sshd:auth): authentication failure; rhost=x user=curi"),
+        make_event(2, src_ip=ip, user="curi", event_type="auth_success", pid=42, host="h",
+                   timestamp="2024-12-10T06:55:50.000Z", raw=f"Accepted password for curi from {ip} port 1 ssh2"),
+        make_event(3, src_ip=None, user=None, event_type="other", pid=42, host="h",
+                   timestamp="2024-12-10T06:55:51.000Z", raw="pam_unix(sshd:session): session opened for user curi"),
+        make_event(4, src_ip=ip, user="bob", event_type="auth_fail", pid=43, host="h",
+                   timestamp="2024-12-10T06:56:00.000Z", raw=f"Failed password for bob from {ip} port 2 ssh2"),
+    ]
+
+
+def test_same_connection_lines_without_ip_are_marked_context(conn):
+    ip, events = session_events()
+    load_events(conn, events)
+    index, _ = build_index(conn, HashEmbedder(), None)
+    result = retrieve(index, HashEmbedder(), f"What did {ip} do?")
+    context = {line.event_id for line in result.lines if line.context}
+    assert {line.event_id for line in result.lines} == {1, 2, 3, 4} and len(context) == 2
+    assert result.facts["matching_log_lines"] == 2  # the facts count only lines with the IP
+    prompt = build_rag_prompt(result)
+    assert prompt.user.count("(context: same connection, no IP/user)") == 2
+    assert "Plus 2 lines marked (context)" in prompt.user
+    # a user filter drops bob's line (same IP, other user); an event-type filter adds no context
+    by_user = retrieve(index, HashEmbedder(), f"What did {ip} do?", Filters(users=["curi"]))
+    assert 4 not in by_user.shown_ids and by_user.filtered_out >= 1
+    by_type = retrieve(index, HashEmbedder(), f"Did {ip} log in successfully?")
+    assert by_type.shown_ids == [2] and by_type.context_lines == 0
+
+
+# ---------- times are parsed, not compared as raw text (must-fix 3) ----------
+
+@pytest.mark.parametrize("value, end, expected", [
+    ("2024-12-10T23:59:59Z", False, "2024-12-10T23:59:59.000Z"),
+    ("2024-12-11T01:00:00+01:00", False, "2024-12-11T00:00:00.000Z"),
+    ("2024-12-10 23:59", False, "2024-12-10T23:59:00.000Z"),
+    ("2024-12-10T06:55:46.123Z", False, "2024-12-10T06:55:46.123Z"),
+    ("2024-12-10", False, "2024-12-10T00:00:00.000Z"),
+    ("2024-12-10", True, "2024-12-10T23:59:59.999Z"),
+    (None, False, None),
+])
+def test_to_utc_timestamp(value, end, expected):
+    assert to_utc_timestamp(value, end_of_day=end) == expected
+
+
+@pytest.mark.parametrize("bad", ["yesterday", "2024-13-01", "2024-02-30", "10/12/2024"])
+def test_bad_times_are_rejected(bad):
+    with pytest.raises(ValueError):
+        Filters(since=bad)
+
+
+def test_cli_time_filters_handle_z_offsets_and_spaces(tmp_path, capsys):
+    db = tmp_path / "soc.db"
+    conn = connect(db)
+    load_events(conn, [
+        make_event(1, timestamp="2024-12-10T23:59:59.000Z", raw="a", src_ip="192.0.2.1"),
+        make_event(2, timestamp="2024-12-11T00:00:00.000Z", raw="b", src_ip="192.0.2.1"),
+        make_event(3, timestamp="2024-12-11T00:30:00.000Z", raw="c", src_ip="192.0.2.1"),
+    ])
+    conn.close()
+    rag_main(["index", str(db), "--embedder", "hash"])
+
+    def shown(*args):
+        capsys.readouterr()
+        assert rag_main(["ask", str(db), "what happened?", "--dry-run", *args]) == 0
+        out = capsys.readouterr().out
+        return {int(tag) for tag in re.findall(r"^\[E(\d+)\]", out, re.M)}
+
+    assert shown("--since", "2024-12-10T23:59:59Z") == {1, 2, 3}        # "." < "Z" used to drop line 1
+    assert shown("--since", "2024-12-11T01:00:00+01:00") == {2, 3}      # the offset used to be ignored
+    assert shown("--since", "2024-12-10 23:59", "--until", "2024-12-11 00:00") == {1, 2}  # " " < "T"
+    with pytest.raises(SystemExit):
+        rag_main(["ask", str(db), "x", "--dry-run", "--since", "last tuesday"])
+
+
+# ---------- terminal output ----------
+
+def test_cli_strips_control_characters_from_printed_log_lines(tmp_path, capsys, monkeypatch):
+    db = tmp_path / "soc.db"
+    conn = connect(db)
+    evil = "Failed password for root from 192.0.2.9 port 1 ssh2\x1b[2J\x1b]0;pwned\x07\u2028fake line"
+    load_events(conn, [make_event(1, src_ip="192.0.2.9", raw=evil)])
+    conn.close()
+    rag_main(["index", str(db), "--embedder", "hash"])
+    monkeypatch.setattr("soc.rag.__main__.make_client",
+                        lambda *a: FakeLLM([answer_json([1], answer="Done\x1b[31m red")]))
+    assert rag_main(["ask", str(db), "What did 192.0.2.9 do?"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out and "\u2028" not in out
+    assert "Failed password for root from 192.0.2.9" in out
+
+
+def test_rag_cli_without_key_prints_one_line_and_exits_1(tmp_path, capsys, monkeypatch):
+    db = make_db_file(tmp_path)
+    rag_main(["index", str(db), "--embedder", "hash"])
+    capsys.readouterr()
+    monkeypatch.setattr("soc.rag.__main__.load_dotenv", lambda *a, **k: None)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    assert rag_main(["ask", str(db), f"What did {ATTACKER} do?", "--backend", "anthropic"]) == 1
+    err = capsys.readouterr().err
+    assert "No Anthropic API key found" in err and len(err.strip().splitlines()) == 1
 
 
 # ---------- prompt ----------

@@ -182,16 +182,30 @@ def _check_outcome(value, checks: AnswerChecks, errors: list[str]) -> None:
         errors.append('"outcome" success_observed must cite a shown successful-login line.')
 
 
-def _check_techniques(value, checks: AnswerChecks, errors: list[str]) -> None:
-    if not isinstance(value, list) or not value:
+def _check_techniques(value, checks: AnswerChecks, errors: list[str], check_ids: bool = True) -> None:
+    """Every technique must be well formed and cite shown lines.
+
+    With ``check_ids`` its id must be one of the incident's MITRE ids, and an incident
+    with no MITRE ids must have an empty list. Without it (a plain set of shown IDs
+    was given, so the MITRE ids are unknown) only the shape and citations are checked.
+    """
+    if not isinstance(value, list):
+        errors.append('"attack_techniques" must be a list.')
+        return
+    if check_ids and checks.mitre_ids and not value:
         errors.append('"attack_techniques" must be a non-empty list.')
+        return
+    if check_ids and not checks.mitre_ids and value:
+        errors.append('"attack_techniques" must be empty: this incident has no MITRE ATT&CK ids.')
         return
     for number, tech in enumerate(value, start=1):
         where = f"Attack technique {number}"
         if not isinstance(tech, dict):
             errors.append(f"{where} must be an object.")
             continue
-        if tech.get("id") not in checks.mitre_ids:
+        if not isinstance(tech.get("id"), str) or not tech["id"].strip():
+            errors.append(f'{where} needs a non-empty "id".')
+        elif check_ids and tech["id"] not in checks.mitre_ids:
             errors.append(f"{where} has id {tech.get('id')!r}, which is not in this incident's mitre_attack "
                           f"({', '.join(sorted(checks.mitre_ids)) or 'none'}).")
         for key in ("name", "why"):
@@ -223,13 +237,19 @@ def _check_names(texts: list[str], checks: AnswerChecks, errors: list[str]) -> N
     """Every IP or user name in the answer must appear in the metadata or the shown lines."""
     known_tokens = set(_TOKEN.findall(checks.known_text))
     known_lower = {token.lower() for token in known_tokens}
+    known_ips = set()  # exact IPs, so 203.0.113.5 is not "known" just because 203.0.113.50 is
+    for candidate in _IP_CANDIDATE.findall(checks.known_text):
+        try:
+            known_ips.add(str(ipaddress.ip_address(candidate)))
+        except ValueError:
+            continue
     for text in texts:
         for candidate in _IP_CANDIDATE.findall(text):
             try:
                 ipaddress.ip_address(candidate)
             except ValueError:
                 continue  # times like 17:26:55 are not IPs
-            if candidate not in checks.known_text:
+            if str(ipaddress.ip_address(candidate)) not in known_ips:
                 errors.append(f"The text names IP {candidate}, which is not in the metadata or the shown lines.")
         for quote, name in _USER_CANDIDATE.findall(text):
             name = name.rstrip(".,;:-")
@@ -286,10 +306,7 @@ def parse_summary(text: str, checks: AnswerChecks | set[int] | list[int]) -> tup
         errors.append(f'"title" is too long ({len(data["title"])} characters, max {MAX_TITLE_CHARS}).')
 
     _check_outcome(data.get("outcome"), checks, errors)
-    if checks.mitre_ids:
-        _check_techniques(data.get("attack_techniques"), checks, errors)
-    elif not isinstance(data.get("attack_techniques"), list):
-        errors.append('"attack_techniques" must be a list.')
+    _check_techniques(data.get("attack_techniques"), checks, errors, check_ids=name_check)
     _check_actions(data, checks, errors)
 
     fp = data.get("false_positive_check")

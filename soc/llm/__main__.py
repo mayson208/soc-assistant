@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 from soc.correlate import load_incidents
 from soc.db import connect
 from soc.llm.client import BACKENDS, LLMError, make_client
-from soc.llm.prompts import prompt_for_incident
+from soc.llm.prompts import prompt_for_incident, terminal_safe
 from soc.llm.summaries import has_current_valid_summary, is_noise, summarize_incident
 
 DEFAULT_LIMIT = 5
@@ -89,11 +89,11 @@ def main(argv: list[str] | None = None) -> int:
             lines = f"{result.shown_lines}/{result.total_lines} lines"
             if result.valid:
                 print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}): "
-                      f"{result.summary.title}")
+                      f"{terminal_safe(result.summary.title)}")
             else:
                 invalid += 1
                 print(f"- #{incident.id} [{incident.severity}] INVALID after {result.attempts} calls: "
-                      f"{'; '.join(result.errors)}")
+                      f"{terminal_safe('; '.join(result.errors))}")
         print(f"{len(chosen) - invalid} valid, {invalid} invalid. Saved to {args.db} (table summaries).")
         return 2 if invalid else 0
     finally:
@@ -113,7 +113,7 @@ def _print_prompts(conn, incidents) -> int:
               f"{prompt.shown_lines - prompt.context_lines} of {prompt.total_lines} evidence lines shown "
               f"+ {prompt.context_lines} context, {prompt.omitted_lines} omitted, "
               f"~{len(prompt.system) + len(prompt.user)} characters =====")
-        print(prompt.user)
+        print(terminal_safe(prompt.user))
     return 0
 
 
