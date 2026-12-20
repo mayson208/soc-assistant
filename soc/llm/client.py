@@ -132,7 +132,11 @@ class FakeLLM:
 
 
 def _default_fake_answer(prompt: str) -> str:
-    """A well-formed answer that cites the first [E<id>] tag in the prompt."""
+    """A well-formed answer that cites the first [E<id>] tag in the prompt.
+
+    It has the keys of both answer shapes (incident summary and log-search answer);
+    each validator ignores the keys it does not use.
+    """
     import json
 
     match = re.search(r"\[E(\d+)\]", prompt)
@@ -143,6 +147,8 @@ def _default_fake_answer(prompt: str) -> str:
         "severity_explanation": "Not assessed (FakeLLM).",
         "next_steps": ["Run with a real backend to get a real summary."],
         "claims": [{"text": "The first evidence line is part of this incident.", "event_ids": cited}],
+        "answer": "FakeLLM output for testing. No real model was called.",
+        "found": bool(cited),
     })
 
 

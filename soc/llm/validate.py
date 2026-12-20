@@ -51,34 +51,27 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def parse_summary(text: str, allowed_ids: set[int] | list[int]) -> tuple[Summary | None, list[str]]:
-    """Parse and check one answer. Returns (Summary, []) or (None, [reasons])."""
-    allowed = set(allowed_ids)
+def load_json_object(text: str) -> tuple[dict | None, list[str]]:
+    """Parse ``text`` as one JSON object (a single ```json fence is tolerated)."""
     try:
         data = json.loads(_strip_fence(text))
     except json.JSONDecodeError as exc:
         return None, [f"Not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})."]
     if not isinstance(data, dict):
         return None, ["The answer must be one JSON object."]
+    return data, []
 
-    errors: list[str] = []
-    for key in TEXT_KEYS:
-        value = data.get(key)
-        if not isinstance(value, str) or not value.strip():
-            errors.append(f'"{key}" must be a non-empty string.')
-        elif len(value) > MAX_TEXT_CHARS:
-            errors.append(f'"{key}" is too long ({len(value)} characters).')
-    if isinstance(data.get("title"), str) and len(data["title"]) > MAX_TITLE_CHARS:
-        errors.append(f'"title" is too long ({len(data["title"])} characters, max {MAX_TITLE_CHARS}).')
 
-    steps = data.get("next_steps")
-    if not isinstance(steps, list) or not steps or not all(isinstance(s, str) and s.strip() for s in steps):
-        errors.append('"next_steps" must be a non-empty list of non-empty strings.')
+def check_claims(claims, allowed: set[int], errors: list[str], *, required: bool = True,
+                 scope: str = "incident") -> list:
+    """Check a "claims" list: each claim has text and cites only allowed event IDs.
 
-    claims = data.get("claims")
-    if not isinstance(claims, list) or not claims:
-        errors.append('"claims" must be a non-empty list.')
-        claims = []
+    Adds reasons to ``errors`` and returns the claims as a list (empty if not a list).
+    With ``required`` the list must not be empty. ``scope`` names what the lines were shown for.
+    """
+    if not isinstance(claims, list) or (required and not claims):
+        errors.append('"claims" must be a non-empty list.' if required else '"claims" must be a list.')
+        return []
     for number, claim in enumerate(claims, start=1):
         if not isinstance(claim, dict):
             errors.append(f"Claim {number} must be an object with \"text\" and \"event_ids\".")
@@ -94,18 +87,46 @@ def parse_summary(text: str, allowed_ids: set[int] | list[int]) -> tuple[Summary
                 errors.append(f"Claim {number} cites {event_id!r}; event IDs must be plain numbers.")
             elif event_id not in allowed:
                 errors.append(f"Claim {number} cites event {event_id}, which is not an evidence line "
-                              "shown for this incident.")
+                              f"shown for this {scope}.")
+    return claims
 
-    # [E123] tags written inside any text must also point at shown evidence.
-    texts = [data.get(key) for key in TEXT_KEYS]
-    texts += steps if isinstance(steps, list) else []
-    texts += [c.get("text") for c in claims if isinstance(c, dict)]
+
+def check_inline_tags(texts: list, allowed: set[int], errors: list[str], scope: str = "incident") -> None:
+    """[E123] tags written inside any text must also point at shown evidence."""
     for text_value in texts:
         if isinstance(text_value, str):
             for tag in _INLINE_TAG.findall(text_value):
                 if int(tag) not in allowed:
                     errors.append(f"The text cites [E{tag}], which is not an evidence line shown "
-                                  "for this incident.")
+                                  f"for this {scope}.")
+
+
+def parse_summary(text: str, allowed_ids: set[int] | list[int]) -> tuple[Summary | None, list[str]]:
+    """Parse and check one answer. Returns (Summary, []) or (None, [reasons])."""
+    allowed = set(allowed_ids)
+    data, errors = load_json_object(text)
+    if data is None:
+        return None, errors
+
+    for key in TEXT_KEYS:
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f'"{key}" must be a non-empty string.')
+        elif len(value) > MAX_TEXT_CHARS:
+            errors.append(f'"{key}" is too long ({len(value)} characters).')
+    if isinstance(data.get("title"), str) and len(data["title"]) > MAX_TITLE_CHARS:
+        errors.append(f'"title" is too long ({len(data["title"])} characters, max {MAX_TITLE_CHARS}).')
+
+    steps = data.get("next_steps")
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, str) and s.strip() for s in steps):
+        errors.append('"next_steps" must be a non-empty list of non-empty strings.')
+
+    claims = check_claims(data.get("claims"), allowed, errors)
+
+    texts = [data.get(key) for key in TEXT_KEYS]
+    texts += steps if isinstance(steps, list) else []
+    texts += [c.get("text") for c in claims if isinstance(c, dict)]
+    check_inline_tags(texts, allowed, errors)
 
     if errors:
         return None, errors
