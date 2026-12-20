@@ -47,10 +47,14 @@ RULE_LABELS: dict[str, str] = {
 
 INCIDENT_COLUMNS = ("incident_key", "title", "group_key", "severity", "score", "start_time", "end_time",
                     "src_ips", "users", "rules", "mitre", "alert_ids", "evidence", "attempt_count",
-                    "volume_bump", "noise", "related_incidents")
+                    "volume_bump", "noise", "related_incidents", "no_success_observed")
 
 # Event types that count as one failed login attempt each (times repeat_count) for the volume bump.
+# Only their user names count toward the 50-user bump (not max_auth_exceeded lines).
 ATTEMPT_TYPES = ("auth_fail", "invalid_user")
+
+# Rules whose evidence always includes a successful login.
+SUCCESS_RULES = ("success_after_failures", "root_login_success")
 
 
 class EventInfo(NamedTuple):
@@ -89,6 +93,7 @@ class Incident:
     volume_bump: bool = False   # the score got +1 for volume
     noise: bool = False         # only failed root logins: background noise
     related_incidents: list[str] = field(default_factory=list)  # incident_keys (user -> IP incidents)
+    no_success_observed: bool = False  # True when no successful login (auth_success) is in the evidence
     incident_key: str = ""      # stable across re-runs: sha1 hex of group_key + start_time
     id: int | None = None       # incidents.id once saved (changes on every re-run)
 
@@ -240,6 +245,8 @@ def build_incident(key: str, alerts: list[Alert], lookup: EvidenceLookup | None 
     src_ips = {alert.src_ip for alert in alerts if alert.src_ip}
     users = {alert.user for alert in alerts if alert.user}
     attempts = 0
+    attempt_users: set[str] = set()  # users named in failed logins / invalid users (for the volume bump)
+    success_seen = any(alert.rule in SUCCESS_RULES for alert in alerts)
     for item in items:
         info = lookup.get(item.event_id)
         if info is None:
@@ -250,6 +257,10 @@ def build_incident(key: str, alerts: list[Alert], lookup: EvidenceLookup | None 
             users.add(info.user)
         if info.event_type in ATTEMPT_TYPES:
             attempts += info.repeat_count
+            if info.user:
+                attempt_users.add(info.user)
+        if info.event_type == "auth_success":
+            success_seen = True
 
     mitre = {part.strip() for alert in alerts for part in alert.mitre.split(",") if part.strip()}
     # "Too many authentication failures" lines: citable evidence, never counted (weight 0).
@@ -260,7 +271,7 @@ def build_incident(key: str, alerts: list[Alert], lookup: EvidenceLookup | None 
             users.add(user)
 
     rules = sorted({alert.rule for alert in alerts}, key=_rule_order)
-    score, severity, volume = severity_score(alerts, config, attempts, len(users))
+    score, severity, volume = severity_score(alerts, config, attempts, len(attempt_users))
     return Incident(
         incident_key=make_incident_key(key, start),
         title=make_title(key, rules, sorted(src_ips)),
@@ -278,6 +289,7 @@ def build_incident(key: str, alerts: list[Alert], lookup: EvidenceLookup | None 
         attempt_count=attempts,
         volume_bump=volume,
         noise=all(rule in config["noise_rules"] for rule in rules),
+        no_success_observed=not success_seen,
     )
 
 
@@ -360,6 +372,7 @@ def load_incidents(conn: sqlite3.Connection) -> list[Incident]:
         values["evidence"] = evidence_from_json(values["evidence"])
         values["volume_bump"] = bool(values["volume_bump"])
         values["noise"] = bool(values["noise"])
+        values["no_success_observed"] = bool(values["no_success_observed"])
         incidents.append(Incident(**values))
     return incidents
 
@@ -374,4 +387,5 @@ def _to_row(incident: Incident) -> tuple:
         json.dumps(incident.mitre), json.dumps(incident.alert_ids),
         evidence_to_json(incident.evidence), incident.attempt_count,
         int(incident.volume_bump), int(incident.noise), json.dumps(incident.related_incidents),
+        int(incident.no_success_observed),
     )

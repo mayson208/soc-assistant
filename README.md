@@ -151,10 +151,11 @@ Settings live in `soc/correlate/config.py`; `--window-hours` changes the inciden
 - **Fields:** `incident_key` (stable: sha1 hex of `group_key` + `start_time`; `id` changes on every run), `title`,
   `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`, `src_ips`, `users`, `rules`,
   `mitre`, `alert_ids`, `evidence` (`{"event_id", "source_file", "line_no"}` for every line), `attempt_count`,
-  `volume_bump`, `noise` and `related_incidents`.
+  `volume_bump`, `noise`, `related_incidents` and `no_success_observed` (1 when no successful login is in the
+  evidence; the AI prompt then says so and forbids calling it a compromise).
 - **Severity score (1–10):** if any alert is critical (rule 5a root login, rule 3b known attacker logged in),
   the score is 10. Otherwise: points of the most severe alert (low 2, medium 4, high 8), plus 1 for each extra
-  *independent* rule (at most +2), plus a +1 volume bump for 1,000+ failed attempts or 50+ user names, capped
+  *independent* rule (at most +2), plus a +1 volume bump for 1,000+ failed attempts or 50+ user names in failed or invalid-user lines, capped
   at 9. Rules 5b and 7 are **context**: they show in the incident but add nothing. Labels: 1–3 low, 4–6 medium,
   7–9 high, 10 critical. Brute force alone tops out at 5 (medium); brute force + spraying + enumeration is 6,
   or 7 (high) with the volume bump; rule 3a alone is 8 (high).
@@ -177,7 +178,11 @@ Incidents by severity (year 2024, default 24 h window):
 
 The one rule 3 hit is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after 5 failed logins
 in 2 minutes, 2 of them from one `message repeated 2 times` line. It is rule 3a, so high (8), not critical.
-It looks like a person mistyping a password.
+It looks like a person mistyping a password. 416 of the 417 full-log incidents have `no_success_observed = 1`.
+
+**The LogHub data has no real critical incident.** Criticals (rule 3b: a known attacker logs in; rule 5a: a
+successful root login) are proven only by the synthetic test fixtures (`tests/fixtures/success_branches.log`,
+`tests/fixtures/attack_scenario.log`), not by LogHub.
 
 ## AI summaries (step 4)
 
@@ -222,6 +227,14 @@ API: use it only on public data such as LogHub, never on logs from a real system
 This project uses the **OpenSSH** dataset from **LogHub**: <https://github.com/logpai/loghub>
 (sample: <https://github.com/logpai/loghub/tree/master/OpenSSH>).
 The raw logs are **not** included in this repository; `scripts/download_data.py` fetches them.
+
+Dataset notes:
+
+- The full SSH log contains repeated segments. For example, 119.7.221.129 has 1,518 lines on Jan 3
+  (12:07–12:26) and 1,518 lines on Jan 4 (23:38–23:56) that are the same messages in the same order, differing
+  only in timestamps, sshd PIDs and source ports; each becomes an incident with 1,079 evidence lines.
+  These are **not** de-duplicated on purpose: the project reports exactly what is in the published log, so
+  counts on the full log include such repeats.
 
 Citation:
 

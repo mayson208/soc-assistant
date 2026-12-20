@@ -220,3 +220,49 @@ def test_round_trip_keeps_new_fields(conn):
     saved = correlate(conn)
     assert load_incidents(conn) == sorted(saved, key=lambda inc: (inc.start_time, inc.id))
     assert json.loads(conn.execute("SELECT related_incidents FROM incidents LIMIT 1").fetchone()[0]) == []
+
+
+# ---------- final step 3 changes ----------
+
+def test_volume_users_count_only_failed_and_invalid_user_lines():
+    from soc.correlate.incidents import EventInfo
+    # 49 users in failed logins + 5 more names only in max_auth / success lines: no bump.
+    evidence = lines(*range(1, 55))
+    lookup = {n: EventInfo(IP, f"user{n}", "auth_fail") for n in range(1, 50)}
+    lookup.update({n: EventInfo(IP, f"user{n}", "max_auth_exceeded") for n in range(50, 55)})
+    (incident,) = build_incidents([alert("password_spraying", 0, 5, evidence=evidence)], lookup)
+    assert len(incident.users) == 54
+    assert (incident.volume_bump, incident.score) == (False, 4)
+    lookup[50] = EventInfo(IP, "user50", "invalid_user")  # the 50th attempted user
+    (incident,) = build_incidents([alert("password_spraying", 0, 5, evidence=evidence)], lookup)
+    assert (incident.volume_bump, incident.score) == (True, 5)
+
+
+def test_no_success_observed_flag(conn):
+    _load_fixture(conn, "success_branches.log")
+    incidents = {inc.group_key: inc for inc in correlate(conn)}
+    assert incidents["ip:203.0.113.60"].no_success_observed is False   # rule 3a: a login succeeded
+    assert incidents["ip:198.51.100.61"].no_success_observed is False  # rule 3b
+    stored = dict(conn.execute("SELECT group_key, no_success_observed FROM incidents").fetchall())
+    assert stored == {"ip:203.0.113.60": 0, "ip:198.51.100.61": 0}
+
+
+def test_no_success_observed_is_stated_in_the_prompt(conn):
+    from soc.llm.prompts import NO_SUCCESS_NOTE, prompt_for_incident
+
+    _load_fixture(conn, "multi_stage_attack.log")
+    correlate(conn)
+    _load_fixture(conn, "success_branches.log")  # adds events and re-runs detection
+    by_key = {inc.group_key: inc for inc in correlate(conn)}
+
+    failed_only = by_key["ip:198.51.100.30"]
+    assert failed_only.no_success_observed is True
+    prompt = prompt_for_incident(conn, failed_only)
+    assert "No successful login was observed" in prompt.user
+    assert NO_SUCCESS_NOTE in prompt.user
+    assert '"no_success_observed": true' in prompt.user
+    assert "do\n  not describe it as a compromise" in prompt.system
+
+    got_in = prompt_for_incident(conn, by_key["ip:203.0.113.60"])
+    assert "No successful login was observed" not in got_in.user
+    assert '"no_success_observed": false' in got_in.user

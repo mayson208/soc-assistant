@@ -94,9 +94,16 @@ RULES FOR YOUR ANSWER:
   for that user from that IP, which makes a break-in more likely. If it is false, say the user had
   logged in from that IP before, so it may be the real user mistyping a password. If it is null,
   do not mention it.
+- If "no_success_observed" is true, no successful login was seen in this incident: say so, and do
+  not describe it as a compromise, break-in or account takeover.
 - Write for a beginner: short sentences, explain terms like "brute force" in a few words.
 - Reply with exactly one JSON object and nothing else (no markdown, no code fences), with these keys:
 {ANSWER_SCHEMA}"""
+
+
+# Added to the prompt when the incident has no successful login in its evidence.
+NO_SUCCESS_NOTE = ("No successful login was observed in this incident. Do not describe it as a compromise, "
+                   "break-in or account takeover.")
 
 
 @dataclass
@@ -236,6 +243,7 @@ def incident_metadata(incident: Incident, lines: list[EvidenceLine], alerts: lis
         "source_ips": _capped(incident.src_ips),
         "user_names": _capped(incident.users),
         "first_seen_user_ip": first_seen_user_ip(alerts),
+        "no_success_observed": bool(getattr(incident, "no_success_observed", False)),
         "alerts": _capped(alerts),
         "evidence_totals": {
             "log_lines": len(lines),
@@ -268,6 +276,7 @@ def build_prompt(incident: Incident, lines: list[EvidenceLine], alerts: list[dic
         metadata,
         META_CLOSE,
         "",
+        *([NO_SUCCESS_NOTE, ""] if getattr(incident, "no_success_observed", False) else []),
         header,
         LOG_OPEN,
         *(format_line(line) for line in shown),

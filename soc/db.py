@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS incidents (
     attempt_count INTEGER NOT NULL DEFAULT 0,  -- failed logins + invalid users in the evidence
     volume_bump INTEGER NOT NULL DEFAULT 0,    -- 1 if the score got the +1 volume bump
     noise       INTEGER NOT NULL DEFAULT 0,    -- 1 = background noise (only failed root logins)
-    related_incidents TEXT NOT NULL DEFAULT '[]'  -- JSON list of incident_key (user incidents -> IP incidents)
+    related_incidents TEXT NOT NULL DEFAULT '[]', -- JSON list of incident_key (user incidents -> IP incidents)
+    no_success_observed INTEGER NOT NULL DEFAULT 0  -- 1 = no successful login in the evidence
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents (severity);
 """
@@ -96,7 +97,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     """
     # alerts and incidents are rebuilt by soc.detect / soc.correlate, so an
     # old layout is simply dropped and created again.
-    for table, newest_column in (("alerts", "first_seen_user_ip"), ("incidents", "related_incidents")):
+    for table, newest_column in (("alerts", "first_seen_user_ip"), ("incidents", "no_success_observed")):
         if _columns(conn, table) and newest_column not in _columns(conn, table):
             conn.execute(f"DROP TABLE {table}")  # table name is a constant, not user input
     events_before = _columns(conn, "events")
