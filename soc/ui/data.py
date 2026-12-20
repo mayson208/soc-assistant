@@ -10,6 +10,7 @@ because a connection may only be used by the thread that made it.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 from collections import OrderedDict
@@ -27,6 +28,7 @@ from soc.ingest import load_events, parse_csv, parse_syslog
 from soc.rag import RagIndexError, build_index, load_index, make_embedder, vectors_path_for
 
 Progress = Callable[[int, str], None]  # (percent 0-100, message)
+BUSY = -1  # progress "percent" for a step of unknown length (the window shows a moving bar)
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 EVIDENCE_DISPLAY_LIMIT = 300  # evidence lines shown per incident (cited lines are always added)
@@ -61,8 +63,14 @@ def default_embedder() -> str:
 
 
 def db_path_for_log(log_path: str | Path, data_dir: str | Path) -> Path:
-    """Each loaded log gets its own database: ``<data_dir>/<log name>.db``."""
-    return Path(data_dir) / f"{Path(log_path).stem}.db"
+    """Each loaded log gets its own database: ``<data_dir>/<log name>-<8 hex>.db``.
+
+    The hex part comes from the file's full path, so ``a/auth.log``, ``b/auth.log``
+    and ``auth.csv`` never share a database.
+    """
+    path = Path(log_path).resolve()
+    tag = hashlib.sha1(str(path).lower().encode("utf-8")).hexdigest()[:8]
+    return Path(data_dir) / f"{path.stem}-{tag}.db"
 
 
 # ---------- the pipeline: ingest -> detect -> correlate -> search index ----------
@@ -97,7 +105,7 @@ def run_pipeline(log_path: str | Path, db_path: str | Path, year: int, embedder_
         alerts = detect(conn)
         progress(55, "Grouping alerts into incidents ...")
         incidents = correlate(conn)
-        progress(65, "Building the log search index (the first run may download the model) ...")
+        progress(BUSY, "Building the log search index (the first run may download the model) ...")
         build_index(conn, make_embedder(embedder_name), vectors_path_for(db_path))
     finally:
         conn.close()
@@ -115,7 +123,7 @@ def ensure_index(conn: sqlite3.Connection, db_path: str | Path, embedder_name: s
             return index
     except RagIndexError:
         pass
-    progress(20, "Building the log search index ...")
+    progress(BUSY, "Building the log search index ...")
     build_index(conn, make_embedder(embedder_name), vectors)
     return load_index(conn, vectors)
 
@@ -309,10 +317,12 @@ def find_incident_for_event(incidents: list[Incident], event_id: int, prefer: in
 
 # ---------- background jobs that call a model ----------
 
-def summarize_job(db_path: str | Path, key: str, client) -> object:
+def summarize_job(db_path: str | Path, key: str, client,
+                  progress: Progress = lambda percent, message: None) -> object:
     """Summarize one incident (by incident_key) in this thread. Returns the SummaryResult."""
     from soc.llm.summaries import summarize_incident
 
+    progress(BUSY, f"Asking {client.name} to explain the incident ...")
     conn = connect(db_path)
     try:
         incident = next((inc for inc in load_incidents(conn) if inc.incident_key == key), None)
@@ -335,7 +345,7 @@ def ask_job(db_path: str | Path, question: str, client, embedder_name: str, embe
         name = index.embedder_name
         if name not in embedders:  # loading a real model takes seconds, so keep it
             embedders[name] = make_embedder(name)
-        progress(60, "Asking the model ...")
+        progress(BUSY, "Asking the model ...")
         return ask(index, embedders[name], question, client)
     finally:
         conn.close()

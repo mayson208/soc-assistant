@@ -4,13 +4,14 @@
     python -m soc.ui data/samples/OpenSSH_2k.log --year 2024   # load a log right away
     python -m soc.ui data/soc.db                        # open a database made by the command line
 
-Loaded logs are stored in data/ui/<log name>.db (change with --data-dir).
+Loaded logs are stored in data/ui/<log name>-<8 hex>.db (change with --data-dir).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import traceback
 
 from dotenv import load_dotenv
 
@@ -31,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     apply_style(app)
+    install_excepthook()
     window = MainWindow(data_dir=args.data_dir, embedder=args.embedder, year=args.year)
     window.show()
     if args.path:
@@ -39,6 +41,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             window.load_log(args.path)
     return app.exec_()
+
+
+def install_excepthook() -> None:
+    """Show unexpected errors in a dialog instead of letting PyQt5 abort the app.
+
+    An exception inside a Qt slot (for example a database error while showing an
+    incident) would otherwise end the program with only a console traceback.
+    """
+    from PyQt5.QtWidgets import QMessageBox
+
+    def hook(kind, value, tb) -> None:
+        traceback.print_exception(kind, value, tb)
+        QMessageBox.critical(None, "SOC Assistant",
+                             f"Unexpected error: {value}\n\nThe details were printed to the console.")
+
+    sys.excepthook = hook
 
 
 if __name__ == "__main__":

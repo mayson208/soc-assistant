@@ -18,6 +18,13 @@ QToolBar QToolButton:hover { background: #475467; }
 QToolBar QComboBox, QToolBar QSpinBox { background: #344054; color: white; border: 1px solid #475467;
                                          border-radius: 4px; padding: 2px 6px; min-height: 20px; }
 QToolBar QComboBox QAbstractItemView { background: white; color: #1d2939; }
+QToolBar::separator { background: #475467; width: 1px; margin: 4px 6px; }
+QToolBar QSpinBox::up-button, QToolBar QSpinBox::down-button { background: #475467; width: 16px;
+                                                                border-left: 1px solid #667085; }
+QToolBar QSpinBox::up-arrow { border-left: 4px solid none; border-right: 4px solid none;
+                              border-bottom: 5px solid #e4e7ec; width: 0; height: 0; }
+QToolBar QSpinBox::down-arrow { border-left: 4px solid none; border-right: 4px solid none;
+                                border-top: 5px solid #e4e7ec; width: 0; height: 0; }
 QLabel.title { font-size: 11pt; font-weight: bold; color: #1d2939; }
 QTreeWidget, QTextBrowser, QLineEdit { background: white; border: 1px solid #d0d5dd; border-radius: 6px; }
 QTreeWidget { alternate-background-color: #f9fafb; }

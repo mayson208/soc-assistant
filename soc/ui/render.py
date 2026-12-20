@@ -29,7 +29,8 @@ h2 {{ font-size: 13pt; margin: 0 0 4px 0; }}
 h3 {{ font-size: 10.5pt; margin: 14px 0 4px 0; color: #344054; }}
 td {{ padding: 2px 8px 2px 0; vertical-align: top; }}
 td.key {{ color: {MUTED}; white-space: nowrap; }}
-th {{ text-align: left; color: {MUTED}; font-weight: normal; padding: 2px 10px 2px 0; }}
+th {{ text-align: left; color: {MUTED}; font-weight: normal; padding: 2px 10px 2px 0; white-space: nowrap; }}
+.nw {{ white-space: nowrap; }}
 a {{ color: #1d5fa7; text-decoration: none; }}
 .muted {{ color: {MUTED}; }}
 .mono {{ font-family: Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace; font-size: 9pt; }}
@@ -45,7 +46,7 @@ def _loc(line) -> str:
 def badge(severity: str, score: int | None = None) -> str:
     color = SEVERITY_COLORS.get(severity, MUTED)
     text = severity.upper() + (f" {score}" if score is not None else "")
-    return f'<span style="background:{color}; color:white; font-weight:bold;">&nbsp;{escape(text)}&nbsp;</span>'
+    return f'<span style="background:{color}; color:white; font-weight:bold; white-space:nowrap;">&nbsp;{escape(text)}&nbsp;</span>'
 
 
 def link_tags(text: str) -> str:
@@ -88,18 +89,33 @@ def line_rows(lines: list[LogLine], highlight: int | None = None) -> str:
     return "".join(rows)
 
 
+def time_span(first: str, last: str) -> str:
+    """'2024-12-10 08:24:35 → 08:26:24' (the date is repeated only when it changes)."""
+    start, end = short_time(first), short_time(last)
+    if start[:10] == end[:10]:
+        end = end[11:]
+    return start if start == end or not end else f"{start} → {end}"
+
+
 def rollup_table(rollup: list[RuleRollup]) -> str:
+    """One row per rule. Cells never wrap (class nw), so the columns stay readable in narrow panes."""
     if not rollup:
         return '<p class="muted">No alert rows found.</p>'
     head = ("<tr><th>#</th><th>Rule</th><th>Severity</th><th>MITRE</th><th>Alerts</th>"
-            "<th>Lines</th><th>Attempts</th><th>First</th><th>Last</th></tr>")
+            "<th>Lines</th><th>Attempts</th><th>Time (UTC)</th></tr>")
     body = "".join(
-        f"<tr><td>{escape(r.number)}</td><td style='white-space:nowrap'>{escape(r.rule)}</td><td>{badge(r.severity)}</td>"
-        f"<td>{escape(r.mitre)}</td><td>{r.alerts}</td><td>{r.lines:,}</td><td>{r.attempts:,}</td>"
-        f"<td style='white-space:nowrap'>{escape(short_time(r.first))}</td>"
-        f"<td style='white-space:nowrap'>{escape(short_time(r.last))}</td></tr>"
+        f"<tr><td class='nw'>{escape(r.number)}</td><td class='nw'>{escape(r.rule)}</td>"
+        f"<td class='nw'>{badge(r.severity)}</td><td class='nw'>{escape(r.mitre)}</td>"
+        f"<td class='nw'>{r.alerts}</td><td class='nw'>{r.lines:,}</td><td class='nw'>{r.attempts:,}</td>"
+        f"<td class='nw'>{escape(time_span(r.first, r.last))}</td></tr>"
         for r in rollup)
     return f"<table>{head}{body}</table>"
+
+
+def _technique_name(technique: dict) -> str:
+    """' Brute Force' after the id, or nothing when the name only repeats the id."""
+    name = str(technique.get("name") or "")
+    return "" if not name or name == str(technique.get("id", "")) else f" {escape(name)}"
 
 
 def summary_html(summary: dict | None, lines_by_id: dict[int, LogLine]) -> str:
@@ -136,7 +152,7 @@ def summary_html(summary: dict | None, lines_by_id: dict[int, LogLine]) -> str:
     techniques = answer.get("attack_techniques") or []
     if techniques:
         items = "".join(
-            f"<li><b>{escape(str(t.get('id', '')))}</b> {escape(str(t.get('name', '')))}: "
+            f"<li><b>{escape(str(t.get('id', '')))}</b>{_technique_name(t)}: "
             f"{link_tags(str(t.get('why', '')))} {cite_links(t.get('event_ids') or [], lines_by_id)}</li>"
             for t in techniques if isinstance(t, dict))
         parts.append(f"<p><b>Techniques</b></p><ul>{items}</ul>")

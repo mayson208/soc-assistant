@@ -25,7 +25,8 @@ from typing import Callable
 
 from PyQt5.QtCore import QUrl, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QProgressBar,
+    QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QProgressBar,
     QPushButton, QSpinBox, QSplitter, QTextBrowser, QToolBar, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -55,12 +56,14 @@ class MainWindow(QMainWindow):
     failed = pyqtSignal(str)
 
     def __init__(self, data_dir: str | Path = "data/ui", embedder: str | None = None, year: int | None = None,
-                 client_factory: Callable = default_client, run_inline: bool = False):
+                 client_factory: Callable = default_client, run_inline: bool = False,
+                 show_dialogs: bool | None = None):
         super().__init__()
         self.data_dir = Path(data_dir)
         self.embedder_name = embedder or data.default_embedder()
         self.client_factory = client_factory
         self.run_inline = run_inline  # run jobs in this thread (for screenshots); the app uses threads
+        self.show_dialogs = (not run_inline) if show_dialogs is None else show_dialogs  # error pop-ups
         self.conn = None
         self.db_path: Path | None = None
         self.incidents: list = []
@@ -70,13 +73,15 @@ class MainWindow(QMainWindow):
         self._embedders: dict = {}
         self._holds_cache: dict = {}
         self._tasks: set[Task] = set()
+        self._busy: set[str] = set()  # running jobs: "load", "summarize", "ask"
+        self._closing = False
 
         self.setWindowTitle("SOC Assistant")
         self.resize(1400, 860)
         self._build_toolbar(year)
         self._build_body()
         self._build_status_bar()
-        self._set_loaded_state(False)
+        self._refresh_controls()
 
     # ---------- building the widgets ----------
 
@@ -221,48 +226,95 @@ class MainWindow(QMainWindow):
 
     # ---------- running jobs ----------
 
-    def _start(self, job: Callable, on_ok: Callable, on_fail: Callable | None = None) -> None:
-        """Run ``job(progress)`` in a background thread (or right here when run_inline)."""
-        self.progress.setVisible(True)
+    def _start(self, name: str, job: Callable, on_ok: Callable, on_fail: Callable | None = None) -> None:
+        """Run ``job(progress)`` in a background thread (or right here when run_inline).
+
+        ``name`` ("load", "summarize" or "ask") marks the job as running until it ends,
+        so the buttons that would clash with it stay disabled meanwhile.
+        """
+        self._busy.add(name)
+        self._refresh_controls()
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.setVisible(True)
         fail = on_fail or self._on_failed
+
+        def succeeded(result) -> None:
+            self._finish(name)
+            on_ok(result)
+
+        def failed(message: str) -> None:
+            self._finish(name)
+            fail(message)
+
         if self.run_inline:
             try:
                 result = job(self._on_progress)
             except Exception as exc:
-                fail(str(exc) or type(exc).__name__)
+                failed(str(exc) or type(exc).__name__)
                 return
-            on_ok(result)
+            succeeded(result)
             return
         task = Task(job, self)
         task.progress.connect(self._on_progress)
-        task.succeeded.connect(on_ok)
-        task.failed.connect(fail)
+        task.succeeded.connect(succeeded)
+        task.failed.connect(failed)
         task.finished.connect(lambda: self._tasks.discard(task))
         self._tasks.add(task)
         task.start()
 
+    def _finish(self, name: str) -> None:
+        self._busy.discard(name)
+        if not self._busy:
+            self.progress.setVisible(False)
+        self._refresh_controls()
+
     def _on_progress(self, percent: int, message: str) -> None:
-        self.progress.setValue(percent)
+        """Show progress; a negative percent (data.BUSY) means "working, length unknown"."""
+        if percent < 0:
+            self.progress.setRange(0, 0)  # a moving busy bar
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
         self.statusBar().showMessage(message)
 
     def _done(self, message: str) -> None:
-        self.progress.setVisible(False)
         self.statusBar().showMessage(message)
 
     def _on_failed(self, message: str) -> None:
+        """Show an error in the status bar and in a dialog, and keep the app usable."""
         self._done(f"Error: {message}")
-        self.load_action.setEnabled(True)
-        self.open_action.setEnabled(True)
-        self._set_loaded_state(self.conn is not None)
+        self._refresh_controls()
         self.failed.emit(message)
+        self.show_error(message)
+
+    def show_error(self, message: str) -> None:
+        if self.show_dialogs and not self._closing:
+            QMessageBox.warning(self, "SOC Assistant", message)
 
     def closeEvent(self, event) -> None:
-        for task in list(self._tasks):
-            task.wait(30000)
+        """Close at once when idle; with a job still running, hide now and close when it ends.
+
+        Destroying a QThread that is still running would crash the app (for example
+        while a slow model call is waiting for an answer).
+        """
+        running = [task for task in self._tasks if task.isRunning()]
+        if running:
+            self._closing = True
+            event.ignore()
+            self.hide()
+            for task in running:
+                task.finished.connect(self._close_when_idle)
+            return
         if self.conn is not None:
             self.conn.close()
+            self.conn = None
         super().closeEvent(event)
+
+    def _close_when_idle(self) -> None:
+        # Closing a hidden window still counts as "last window closed", so the app then quits.
+        if not any(task.isRunning() for task in self._tasks):
+            self.close()
 
     # ---------- loading ----------
 
@@ -281,28 +333,25 @@ class MainWindow(QMainWindow):
         log_path = Path(path)
         db_path = data.db_path_for_log(log_path, self.data_dir)
         year, embedder = self.year_box.value(), self.embedder_name
-        self.load_action.setEnabled(False)
-        self.open_action.setEnabled(False)
-        self._set_loaded_state(False)
         self.statusBar().showMessage(f"Loading {log_path.name} ...")
-        self._start(lambda progress: data.run_pipeline(log_path, db_path, year, embedder, progress),
+        self._start("load", lambda progress: data.run_pipeline(log_path, db_path, year, embedder, progress),
                     self._on_pipeline_done)
 
     def _on_pipeline_done(self, result: data.PipelineResult) -> None:
-        self.load_action.setEnabled(True)
-        self.open_action.setEnabled(True)
-        self.open_db(result.db_path, quiet=True)
+        if not self.open_db(result.db_path, quiet=True):
+            return  # the error is already shown
+        # Only the file name: a full path would show the user name (and end up in screenshots).
         self._done(f"Loaded {result.parsed:,} events ({result.added:,} new): {result.alerts} alerts, "
-                   f"{result.incidents} incidents. Database: {result.db_path}")
+                   f"{result.incidents} incidents. Database: {result.db_path.name}")
         self.loaded.emit()
 
-    def open_db(self, path: str | Path, quiet: bool = False) -> None:
-        """Show the incidents of an existing database."""
+    def open_db(self, path: str | Path, quiet: bool = False) -> bool:
+        """Show the incidents of an existing database. Returns False (and shows the error) if it fails."""
         try:
             conn, incidents = data.open_database(path)
         except Exception as exc:
             self._on_failed(str(exc))
-            return
+            return False
         if self.conn is not None:
             self.conn.close()
         self.conn, self.incidents, self.db_path = conn, incidents, Path(path)
@@ -311,9 +360,9 @@ class MainWindow(QMainWindow):
         self.highlighted_event = None
         self.setWindowTitle(f"SOC Assistant – {self.db_path.name}")
         self._fill_table()
-        self._set_loaded_state(True)
+        self._refresh_controls()
         if not quiet:
-            self._done(f"Opened {self.db_path} ({len(incidents)} incidents).")
+            self._done(f"Opened {self.db_path.name} ({len(incidents)} incidents).")
             self.loaded.emit()
         real, _ = data.split_incidents(self.incidents)
         if real:
@@ -322,16 +371,18 @@ class MainWindow(QMainWindow):
             self.detail.setHtml(f"<style>{render.CSS}</style><h2>No incidents</h2>"
                                 "<p class='muted'>No detection rule fired on this log. You can still ask "
                                 "questions about it below.</p>")
+        return True
 
-    def _set_loaded_state(self, loaded: bool) -> None:
-        self.question.setEnabled(loaded)
-        self.ask_button.setEnabled(loaded)
-        self._update_summarize_button()
-
-    def _update_summarize_button(self) -> None:
+    def _refresh_controls(self) -> None:
+        """Enable only what makes sense now: nothing clashes with a running job."""
+        busy = self._busy
+        self.load_action.setEnabled(not busy)
+        self.open_action.setEnabled(not busy)
+        ready = self.conn is not None and "load" not in busy
+        self.question.setEnabled(ready)
+        self.ask_button.setEnabled(ready and "ask" not in busy)
         inc = self.current_incident
-        enabled = self.conn is not None and inc is not None and not inc.noise
-        self.summarize_button.setEnabled(enabled)
+        self.summarize_button.setEnabled(ready and inc is not None and not inc.noise and "summarize" not in busy)
         self.summarize_button.setToolTip(
             "Background noise is not summarized." if inc is not None and inc.noise
             else "Ask the selected model to explain this incident, citing its lines.")
@@ -370,7 +421,7 @@ class MainWindow(QMainWindow):
         ])
         item.setIcon(0, severity_icon(incident.severity))
         item.setData(0, ROLE_INCIDENT, incident.id)
-        item.setToolTip(1, incident.title)
+        item.setToolTip(1, f"<p>{escape(incident.title)}</p>")  # titles hold user names from the log
         item.setToolTip(4, data.rules_text(incident.rules))
         return item
 
@@ -423,7 +474,7 @@ class MainWindow(QMainWindow):
         self.detail_title.setText(f"Incident #{incident.id}")
         if highlight is not None:
             self.detail.scrollToAnchor(f"E{highlight}")
-        self._update_summarize_button()
+        self._refresh_controls()
 
     def summarize_selected(self) -> None:
         """Ask the model to explain the selected incident (in the background)."""
@@ -435,10 +486,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._on_failed(str(exc))
             return
-        self.summarize_button.setEnabled(False)
-        db_path, key = self.db_path, incident.incident_key
-        self.statusBar().showMessage(f"Summarizing incident #{incident.id} with {client.name} ...")
-        self._start(lambda progress: data.summarize_job(db_path, key, client),
+        db_path, key, name = self.db_path, incident.incident_key, client.name
+        self.statusBar().showMessage(f"Summarizing incident #{incident.id} with {name} ...")
+        self._start("summarize", lambda progress: data.summarize_job(db_path, key, client, progress),
                     lambda result: self._on_summary(incident.id, result))
 
     def _on_summary(self, incident_id: int, result) -> None:
@@ -446,7 +496,7 @@ class MainWindow(QMainWindow):
         self._done(f"Summary for #{incident_id}: {state}, {result.attempts} call(s) to {result.model}.")
         if self.current_incident is not None and self.current_incident.id == incident_id:
             self._show_incident(self.current_incident, self.highlighted_event)
-        self._update_summarize_button()
+        self._refresh_controls()
         self.summarized.emit()
 
     # ---------- ask panel ----------
@@ -461,21 +511,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._on_failed(str(exc))
             return
-        self.ask_button.setEnabled(False)
         db_path, embedder, embedders = self.db_path, self.embedder_name, self._embedders
         self.answer.setHtml(f"<style>{render.CSS}</style><p class='muted'>Searching …</p>")
-        self._start(lambda progress: data.ask_job(db_path, question, client, embedder, embedders, progress),
+        self._start("ask", lambda progress: data.ask_job(db_path, question, client, embedder, embedders, progress),
                     self._on_answer, self._on_ask_failed)
 
     def _on_answer(self, result) -> None:
-        self.ask_button.setEnabled(True)
         self.last_answer = result
         self.answer.setHtml(render.answer_html(result))
         self._done(f"Answered ({result.status}).")
         self.answered.emit()
 
     def _on_ask_failed(self, message: str) -> None:
-        self.ask_button.setEnabled(True)
         self.answer.setHtml(f"<style>{render.CSS}</style><p class='note'>{escape(message)}</p>")
         self._on_failed(message)
 
@@ -512,5 +559,5 @@ class MainWindow(QMainWindow):
         target = next((line for line in lines if line.event_id == event_id), None)
         where = f"{target.source_file}:{target.line_no}" if target else f"E{event_id}"
         self.statusBar().showMessage(f"{where} (not part of any incident)")
-        self._update_summarize_button()
+        self._refresh_controls()
 

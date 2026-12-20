@@ -318,14 +318,15 @@ escapes an attacker could put in a log line) replaced by `?`.
 python -m soc.ui                                            # then "Load log file…"
 python -m soc.ui data/samples/OpenSSH_2k.log --year 2024    # load a log right away
 python -m soc.ui data/soc.db                                # open a database made on the command line
-python -m soc.ui ... --embedder hash                        # fast search index, no model download
+python -m soc.ui ... --embedder hash                        # new indexes: fast, no model download
 ```
 
 ![Incidents](docs/screenshots/1-incidents.png)
 
 - **Load log file** (.log or .csv) runs ingest, detection, correlation and the search index in a background
-  thread with a progress bar. Each log gets its own database, `data/ui/<log name>.db` (`--data-dir` to change);
-  loading the same file again adds nothing. Classic syslog has no year: set **Log year** first.
+  thread with a progress bar. Each log gets its own database, `data/ui/<log name>-<8 hex>.db` (the hex part
+  comes from the file's full path, so two `auth.log` files never mix; `--data-dir` to change). Loading the same
+  file again adds nothing. Classic syslog has no year: set **Log year** first.
 - **Incident table:** severity and score, title, source IP / user, start (UTC) and rule numbers, worst first.
   Noise incidents (only failed root logins) are collapsed under **Background noise (N)**.
 - **Detail pane:** metadata, a per-rule rollup (alerts, lines, attempts, first/last), the evidence lines as
@@ -335,14 +336,21 @@ python -m soc.ui ... --embedder hash                        # fast search index,
 ![AI summary](docs/screenshots/2-summary.png)
 
 - **Ask the logs:** a question goes through `soc.rag` (the index is built first if it is missing or out of date).
+  A database that already has an index keeps using that index's embedder, so `--embedder hash` only avoids the
+  model download for new indexes.
   Citations in the answer (and in summaries) are links: clicking one selects the incident that holds that line
   and highlights it, or shows the line with its neighbours if it is in no incident.
 - **Model:** *Fake* (default, free, offline) or *Claude*. Claude is greyed out with a hint until
   `ANTHROPIC_API_KEY` is set; it sends the shown log lines to the API and costs money, so use public data only.
 
+- **Errors** (a bad file, a damaged database, a failed model call) appear in a dialog and in the status bar;
+  the app stays usable. While a log loads, Summarize and Ask wait; closing during a model call hides the window
+  and exits when the call ends.
+
 ![Ask the logs](docs/screenshots/3-ask.png)
 
-The screenshots use the Fake model, so the summary and answer text is canned. Make them again with
+The screenshots use the Fake model, so the summary and answer text is canned (the answer in the last one
+is a fixed reply written by the screenshot script). Make them again with
 `python -m soc.ui.screenshots` (offscreen Qt, Fake model, hash embedder, 2k sample). The UI tests
 (`tests/test_ui.py`) use pytest-qt with `QT_QPA_PLATFORM=offscreen`, FakeLLM and HashEmbedder.
 

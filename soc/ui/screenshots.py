@@ -11,7 +11,9 @@ database that is deleted afterwards.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -24,6 +26,23 @@ def _prepare_offscreen() -> None:
     # The offscreen platform has no font list of its own; point it at the system fonts.
     if sys.platform == "win32":
         os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
+
+
+def canned_answer(prompt: str, incident_ids: set[int]) -> str:
+    """A fixed log-search answer for the screenshot that cites shown lines of the selected incident.
+
+    FakeLLM's default answer cites the first line in the prompt, which may lie outside
+    every incident; citing the incident's own lines shows the jump into its evidence.
+    """
+    shown = [int(i) for i in re.findall(r"\[E(\d+)\]", prompt)]
+    cited = [i for i in shown if i in incident_ids][:2] or shown[:1]
+    return json.dumps({
+        "answer": "Canned Fake answer (no model was called). The cited lines are login attempts from this IP.",
+        "found": bool(cited),
+        "claims": [{"text": "These lines are login attempts from this IP.", "event_ids": cited}],
+        "incident_ids": [],
+        "next_steps": ["Switch the model to Claude for a real answer."],
+    })
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         shoot(window, "2-summary.png")
 
         # 3. A question with a cited answer; its first citation is opened.
+        evidence = set(window.current_incident.event_ids) if window.current_incident else set()
+        window.client_factory = lambda backend: FakeLLM(lambda prompt: canned_answer(prompt, evidence))
         window.question.setText(args.question)
         window.ask_question()
         answer = window.last_answer
