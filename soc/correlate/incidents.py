@@ -90,7 +90,7 @@ class Incident:
     alert_ids: list[int] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)  # every log line, oldest file/line first
     attempt_count: int = 0      # failed logins + invalid users in the evidence (repeat_count added up)
-    volume_bump: bool = False   # the score got +1 for volume
+    volume_bump: int = 0        # points added for volume: 0, 1 (1,000+ attempts or 50+ users) or 2 (10,000+)
     noise: bool = False         # only failed root logins: background noise
     related_incidents: list[str] = field(default_factory=list)  # incident_keys (user -> IP incidents)
     no_success_observed: bool = False  # True when no successful login (auth_success) is in the evidence
@@ -175,22 +175,23 @@ def _points(alert: Alert, config: dict) -> int:
 
 def severity_score(alerts: list[Alert], config: dict | None = None,
                    attempts: int = 0, distinct_users: int = 0) -> tuple[int, str, bool]:
-    """Score an incident 1-10. Returns (score, label, volume_bump_applied).
+    """Score an incident 1-10. Returns (score, label, volume_bump_points).
 
     See soc/correlate/config.py for the formula.
     """
     config = config or CORRELATE_CONFIG
     base = max(_points(alert, config) for alert in alerts)  # also checks every severity
-    volume = False
+    volume = 0
     if any(is_critical(alert) for alert in alerts):
         score = 10
     else:
         independent = {alert.rule for alert in alerts} - set(config["context_rules"])
         bonus = min(max(len(independent) - 1, 0) * config["extra_rule_bonus"], config["max_bonus"])
-        volume = (attempts >= config["volume_min_attempts"]
-                  or distinct_users >= config["volume_min_users"])
-        score = min(base + bonus + (config["volume_bump"] if volume else 0),
-                    config["max_non_critical_score"])
+        if attempts >= config["volume_big_attempts"]:
+            volume = config["volume_big_bump"]
+        elif attempts >= config["volume_min_attempts"] or distinct_users >= config["volume_min_users"]:
+            volume = config["volume_bump"]
+        score = min(base + bonus + volume, config["max_non_critical_score"])
     for lowest, label in config["labels"]:
         if score >= lowest:
             return score, label, volume
@@ -370,7 +371,7 @@ def load_incidents(conn: sqlite3.Connection) -> list[Incident]:
         for name in ("src_ips", "users", "rules", "mitre", "alert_ids", "related_incidents"):
             values[name] = json.loads(values[name])
         values["evidence"] = evidence_from_json(values["evidence"])
-        values["volume_bump"] = bool(values["volume_bump"])
+        values["volume_bump"] = int(values["volume_bump"])
         values["noise"] = bool(values["noise"])
         values["no_success_observed"] = bool(values["no_success_observed"])
         incidents.append(Incident(**values))

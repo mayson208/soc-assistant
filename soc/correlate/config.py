@@ -13,7 +13,8 @@ Severity score (1-10), a deliberately simple formula:
     score = points of the most severe alert (low 2, medium 4, high 8)
           + 1 for every extra *independent* rule, at most +2
             (context rules 5b and 7 are shown but add nothing)
-          + 1 volume bump if the evidence holds 1,000+ failed attempts
+          + volume bump: +2 if the evidence holds 10,000+ failed attempts,
+            else +1 for 1,000+ failed attempts
             or 50+ different user names
           capped at 9
 
@@ -21,7 +22,7 @@ Severity score (1-10), a deliberately simple formula:
 
 Examples with the default rules:
     failed root logins only (5b)                         2 -> low, and noise
-    brute force only                                     4 -> medium (5 with volume)
+    brute force only                                     4 -> medium (5 with volume, 6 with 10k+)
     brute force + spraying + enumeration                 6 -> medium (7 high with volume)
     rule 3a (5+ failures, then a login)                  8 -> high
     rule 5a or 3b                                       10 -> critical
@@ -45,6 +46,9 @@ CORRELATE_CONFIG: dict = {
     "volume_bump": 1,
     "volume_min_attempts": 1000,
     "volume_min_users": 50,
+    # Bigger volume bump: +2 instead of +1 at this many failed attempts.
+    "volume_big_bump": 2,
+    "volume_big_attempts": 10_000,
     # Highest score without a critical alert.
     "max_non_critical_score": 9,
     # An incident made only of these rules is background noise (noise = 1).

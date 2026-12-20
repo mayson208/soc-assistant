@@ -187,9 +187,20 @@ def test_volume_bump_at_1000_attempts_or_50_users(attempts, users, bumped):
 
 
 def test_brute_force_alone_never_reaches_high():
-    assert score([alert("ssh_brute_force", 0, 5)], attempts=50_000, users=500) == (5, "medium")
+    assert score([alert("ssh_brute_force", 0, 5)], attempts=50_000, users=500) == (6, "medium")
     three = [alert(r, 0, 5) for r in ("ssh_brute_force", "password_spraying", "invalid_user_enumeration")]
     assert score(three, attempts=1000) == (7, "high")
+
+
+def test_volume_bump_is_2_from_10000_failed_attempts():
+    brute = [alert("ssh_brute_force", 0, 5)]
+    assert score(brute, attempts=999) == (4, "medium")
+    assert score(brute, attempts=1000) == (5, "medium")
+    assert score(brute, attempts=9_999, users=500) == (5, "medium")  # 50+ users is still +1
+    assert score(brute, attempts=10_000) == (6, "medium")
+    assert severity_score(brute, attempts=10_000)[2] == 2  # the bump size is reported
+    three = [alert(r, 0, 5) for r in ("ssh_brute_force", "password_spraying", "invalid_user_enumeration")]
+    assert score(three, attempts=10_000) == (8, "high")
 
 
 def test_only_critical_alerts_make_an_incident_critical():

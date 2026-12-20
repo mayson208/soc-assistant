@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     alert_ids   TEXT NOT NULL,     -- JSON list of alerts.id
     evidence    TEXT NOT NULL,     -- JSON list of {"event_id", "source_file", "line_no"}
     attempt_count INTEGER NOT NULL DEFAULT 0,  -- failed logins + invalid users in the evidence
-    volume_bump INTEGER NOT NULL DEFAULT 0,    -- 1 if the score got the +1 volume bump
+    volume_bump INTEGER NOT NULL DEFAULT 0,    -- points added for volume: 0, 1 (1,000+ attempts or 50+ users) or 2 (10,000+ attempts)
     noise       INTEGER NOT NULL DEFAULT 0,    -- 1 = background noise (only failed root logins)
     related_incidents TEXT NOT NULL DEFAULT '[]', -- JSON list of incident_key (user incidents -> IP incidents)
     no_success_observed INTEGER NOT NULL DEFAULT 0  -- 1 = no successful login in the evidence
