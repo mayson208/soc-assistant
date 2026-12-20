@@ -1,0 +1,72 @@
+"""Turn sshd message text into an event_type and pull out the user and IP.
+
+The checks run in order and the first match wins, so
+"Failed password for invalid user bob" is an auth_fail (not invalid_user).
+"""
+
+from __future__ import annotations
+
+import re
+
+from soc.ingest.events import clean_ip
+
+# Where an IP address can appear in sshd messages, most specific first.
+_IP_PATTERNS = [
+    re.compile(r"\bfrom (\S+)"),                         # "from 1.2.3.4 port 22", "from 1.2.3.4: 11: Bye"
+    re.compile(r"\bclosed by (\S+)"),                    # "Connection closed by 1.2.3.4 [preauth]"
+    re.compile(r"\brhost=(\S+)"),                         # pam_unix "... rhost=1.2.3.4"
+    re.compile(r"\[(\S+)\]"),                             # "reverse mapping ... [1.2.3.4] failed"
+]
+
+# Where a user name can appear, most specific first.
+_USER_PATTERNS = [
+    re.compile(r"\bfor invalid user (\S*) from "),        # Failed password for invalid user bob from ...
+    re.compile(r"\b(?:Failed|Accepted) \S+ for (\S*) from "),  # Failed/Accepted password for bob from ...
+    re.compile(r"\bInvalid user (\S*) from "),            # Invalid user bob from ...
+    re.compile(r"\binvalid user (\S+)"),                  # input_userauth_request: invalid user bob [preauth]
+    re.compile(r"\buser=(\S+)"),                          # pam_unix ... user=root
+    re.compile(r"authentication failures for (?:invalid user )?(\S+)"),  # Too many authentication failures for root
+]
+
+
+def classify_message(message: str) -> str:
+    """Return the event_type for an sshd message.
+
+    auth_success       - "Accepted password" / "Accepted publickey"
+    auth_fail          - "Failed password"
+    invalid_user       - "Invalid user"
+    preauth_disconnect - a "[preauth]" line about a disconnect or closed connection
+    other              - anything else
+    """
+    if "Accepted password" in message or "Accepted publickey" in message:
+        return "auth_success"
+    if "Failed password" in message:
+        return "auth_fail"
+    if "Invalid user" in message:
+        return "invalid_user"
+    if "[preauth]" in message:
+        lowered = message.lower()
+        if "disconnect" in lowered or "closed" in lowered:
+            return "preauth_disconnect"
+    return "other"
+
+
+def extract_ip(message: str) -> str | None:
+    """Return the first valid IP address found in the message, or None."""
+    for pattern in _IP_PATTERNS:
+        for match in pattern.finditer(message):
+            token = match.group(1)
+            # Try the token as-is first (IPv6 can end in ':'), then without trailing punctuation.
+            ip = clean_ip(token) or clean_ip(token.rstrip(":,;"))
+            if ip:
+                return ip
+    return None
+
+
+def extract_user(message: str) -> str | None:
+    """Return the user name mentioned in the message, or None."""
+    for pattern in _USER_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            return match.group(1) or None  # an empty name ("Invalid user  from") becomes None
+    return None
