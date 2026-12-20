@@ -2,6 +2,7 @@
 anthropic==0.86.0
 numpy==2.4.3
 pandas==3.1.2
+PyQt5==5.15.11  # desktop app (step 6)
 python-dotenv==1.2.2
 requests==2.32.5
 sentence-transformers==6.3.0  # local embeddings for log search (pulls in torch; CPU is enough)
@@ -9,3 +10,4 @@ tzdata==2026.6  # time zone database; Windows has none built in
 
 # Testing
 pytest==9.2.0
+pytest-qt==4.5.0  # UI tests (run offscreen)

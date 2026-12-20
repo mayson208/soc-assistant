@@ -6,7 +6,7 @@ Every conclusion cites the exact log lines behind it.
 
 **Design rule:** rules find the attacks; the AI only explains them.
 
-> Status: steps 0–5 done (setup, ingest, detection, correlation, AI summaries, log search). The PyQt5 UI comes next.
+> Status: steps 0–6 done (setup, ingest, detection, correlation, AI summaries, log search, desktop app).
 
 ## Quick start
 
@@ -25,6 +25,9 @@ python -m soc.llm data/soc.db --dry-run  # show the AI prompts (free; drop --dry
 python -m soc.rag index data/soc.db      # build the log search index (local, free)
 python -m soc.rag ask data/soc.db "What did 173.234.31.186 do?" --dry-run  # show the question prompt
 ```
+
+Or do it all from the desktop app: `python -m soc.ui data/samples/OpenSSH_2k.log --year 2024`
+(see [Desktop app](#desktop-app-step-6)).
 
 On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
 auth_success 1, and 0 unparsed lines.
@@ -52,7 +55,7 @@ soc-assistant/
 │   ├── correlate/         # group alerts into incidents (step 3)
 │   ├── rag/               # log search: chunks, embeddings, filters, cited answers (step 5)
 │   ├── llm/               # AI summaries: client, prompts, validation (step 4)
-│   ├── ui/                # PyQt5 windows (step 6)
+│   ├── ui/                # PyQt5 desktop app: python -m soc.ui (step 6)
 │   └── db.py              # SQLite setup
 └── tests/
 ```
@@ -297,6 +300,40 @@ Indexing took **55 s** on a laptop CPU (chunking 11 s, embedding 42 s, saving 2 
 A question takes 0.01–0.3 s to search after the model loads (~5 s). "What did 123.255.103.142 do?" finds all 21
 lines of that IP (5 successful logins of `curi`, 8 failed attempts) plus 3 lines of the same connections that
 carry no IP, and incident #179 (rule 3a, high).
+
+## Desktop app (step 6)
+
+```bash
+python -m soc.ui                                            # then "Load log file…"
+python -m soc.ui data/samples/OpenSSH_2k.log --year 2024    # load a log right away
+python -m soc.ui data/soc.db                                # open a database made on the command line
+python -m soc.ui ... --embedder hash                        # fast search index, no model download
+```
+
+![Incidents](docs/screenshots/1-incidents.png)
+
+- **Load log file** (.log or .csv) runs ingest, detection, correlation and the search index in a background
+  thread with a progress bar. Each log gets its own database, `data/ui/<log name>.db` (`--data-dir` to change);
+  loading the same file again adds nothing. Classic syslog has no year: set **Log year** first.
+- **Incident table:** severity and score, title, source IP / user, start (UTC) and rule numbers, worst first.
+  Noise incidents (only failed root logins) are collapsed under **Background noise (N)**.
+- **Detail pane:** metadata, a per-rule rollup (alerts, lines, attempts, first/last), the evidence lines as
+  `source_file:line_no` (first 300, plus every line a summary cites), and the AI summary if there is one.
+  **Summarize** asks the chosen model about the selected incident (noise is not summarized).
+
+![AI summary](docs/screenshots/2-summary.png)
+
+- **Ask the logs:** a question goes through `soc.rag` (the index is built first if it is missing or out of date).
+  Citations in the answer (and in summaries) are links: clicking one selects the incident that holds that line
+  and highlights it, or shows the line with its neighbours if it is in no incident.
+- **Model:** *Fake* (default, free, offline) or *Claude*. Claude is greyed out with a hint until
+  `ANTHROPIC_API_KEY` is set; it sends the shown log lines to the API and costs money, so use public data only.
+
+![Ask the logs](docs/screenshots/3-ask.png)
+
+The screenshots use the Fake model, so the summary and answer text is canned. Make them again with
+`python -m soc.ui.screenshots` (offscreen Qt, Fake model, hash embedder, 2k sample). The UI tests
+(`tests/test_ui.py`) use pytest-qt with `QT_QPA_PLATFORM=offscreen`, FakeLLM and HashEmbedder.
 
 ## Data and license
 
