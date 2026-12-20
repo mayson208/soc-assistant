@@ -51,18 +51,27 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
 - No root login ever succeeds in this data, so rule 5 only produces the "failed root logins" variant.
 - Known gap: `message repeated 5 times: [ Failed password ...]` counts as one failure, not five.
 
-## Step 3 — Correlation (2026-12-20)
+## Step 3 — Correlation, plus step 2 rule changes (2026-12-20)
 
-- `soc/correlate/` groups alerts into incidents: same `src_ip` (or same user for rule 6), overlapping or
-  at most 30 min apart (configurable). Saved to an `incidents` table; `python -m soc.correlate <db>`.
-- Severity score is a documented simple formula (max alert points + 1 per extra rule, capped), with rule 3 or
-  any root success forcing **critical**. Settings in `soc/correlate/config.py`.
-- Results (year 2024): 2k sample 27 alerts → 9 incidents (3 high, 6 medium). Full log 1,924 alerts →
-  729 incidents (203 high, 526 medium, 0 critical, 0 low). 54 of them are rule-6 incidents keyed by user
-  (35 on `root`, 19 on `admin`). 296 incidents have one rule, 127 have five.
+- `soc/correlate/` groups alerts into incidents: same `src_ip` (or same user for rule 6), starting within
+  24 h of the incident's first alert (configurable). Saved to an `incidents` table; `python -m soc.correlate <db>`.
+- Severity score is a documented simple formula (max alert points + 1 per extra rule, capped at 9), with
+  rule 3 or rule 5a forcing **critical**. Settings in `soc/correlate/config.py`.
+- Rule changes from sec-analyst: `repeat_count` for "message repeated N times" (count rules add it up),
+  rule 3 second branch (success from an IP that fired rule 1/2/4 in the prior 24 h), rule 5 split into
+  5a (root success, critical) and 5b (5+ failed root logins, low), rule 7 is T1595 and also counts
+  "Read from socket failed: Connection reset by peer [preauth]", one alert spans at most 60 min.
+- IP-less lines get the IP of the same `sshd[PID]` from at most 10 min earlier: 266 lines in the sample,
+  111,857 in the full log. "Disconnecting: Too many authentication failures" lines are now tied to an IP,
+  so they count toward rule 7 (they are still `preauth_disconnect`, not brute-force evidence).
+- QA fixes: alerts and incidents cite `event_id` + `source_file` + `line_no` (no bare line numbers),
+  window edges pinned by tests, same-second ties in rule 3 broken on line order, root successes merged per IP.
+- Results (year 2024): 2k sample 28 alerts → 10 incidents (3 high, 3 medium, 4 low). Full log 2,707
+  alerts → 712 incidents (1 critical, 151 high, 254 medium, 306 low).
+- Rule 3 now fires once on the full log, only because of `repeat_count`: `curi` from 123.255.103.142 had
+  5 failures (counting a "repeated 2 times" line) before logging in. Before, it was 4. Branch (b) fires 0 times:
+  no IP that logs in successfully ever fired rule 1, 2 or 4.
 - Design choice: rule-6 incidents are not chained into IP incidents. Chaining would let `root` (attacked by
   hundreds of IPs) merge most of the full log into a few giant incidents.
-- Long, steady attacks become long incidents: the biggest (183.63.110.206) runs ~15 hours with 34,680
-  evidence lines, because a 30-min gap is never reached. A later step may want a maximum incident length.
 - Bug avoided: re-running detection replaces alerts with new ids, which would leave incidents pointing at
   the wrong alerts. `save_alerts` now deletes incidents too.

@@ -19,7 +19,7 @@ pip install -r requirements.txt
 
 python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into data/samples/
 python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
-python -m soc.detect data/soc.db  # run the 7 detection rules, save alerts
+python -m soc.detect data/soc.db  # run the detection rules, save alerts
 python -m soc.correlate data/soc.db  # group alerts into incidents
 ```
 
@@ -69,6 +69,7 @@ Every event is stored in the `events` table with these columns:
 | `raw`         | The original log text, unchanged |
 | `line_no`     | Physical line in the file where the entry starts (1-based) |
 | `source_file` | Path relative to `data/` (e.g. `samples/OpenSSH_2k.log`), or just the file name for files elsewhere |
+| `repeat_count` | How many events the line stands for: N for `message repeated N times: [...]`, else 1 |
 | `raw_hash`    | Short SHA-256 of `raw`, part of the duplicate check |
 
 Ingest rules:
@@ -80,65 +81,82 @@ Ingest rules:
   A rotated or rewritten file with the same name still gets its new lines stored, and skipped rows are reported.
 - Missing values are stored as SQL `NULL`, never the text `"nan"`.
 - All SQL is parameterized; each file loads in a single transaction.
+- `message repeated 5 times: [ Failed password ...]` stays **one row** with `repeat_count = 5`.
+- A line with no IP (e.g. `fatal: Read from socket failed: Connection reset by peer [preauth]`) gets the
+  `src_ip` of an earlier line from the same sshd process (same host and `sshd[PID]`, at most 10 minutes before).
+  The `raw` text is not changed, so the IP in `src_ip` may not appear in the cited line.
 
 ## Detection rules
 
-`python -m soc.detect <db>` runs 7 rules (plain Python and Pandas, no AI) and replaces the `alerts` table.
-Thresholds live in one dict in `soc/detect/config.py`. Overlapping windows for the same IP or user merge
-into one alert. Each alert stores the rule, MITRE ATT&CK id, severity, `src_ip`/`user`, window start/end,
-and the evidence `line_nos` (plus `event_ids`, which are unique across files).
+`python -m soc.detect <db>` runs the rules (plain Python and Pandas, no AI) and replaces the `alerts` table.
+Thresholds live in `soc/detect/config.py`. Overlapping windows for the same IP or user merge into one alert,
+but one alert never spans more than **60 minutes** (`MAX_ALERT_MINUTES`); a longer attack gives several alerts.
+Window edges are inclusive (10 failures exactly 5:00 apart fire; 5:00.001 do not).
+Count rules add up `repeat_count`; rules that count different users or IPs do not.
+
+Each alert stores the rule, MITRE ATT&CK id, severity, `src_ip`/`user`, window start/end, `event_count`
+(log lines), `attempt_count` (events those lines stand for) and `evidence`: a JSON list of
+`{"event_id", "source_file", "line_no"}` so every citation names the exact file and line.
 
 | # | Rule | Fires when | MITRE | Severity |
 |---|------|------------|-------|----------|
 | 1 | `ssh_brute_force` | One IP fails 10+ logins in 5 min | T1110.001 | medium |
 | 2 | `password_spraying` | One IP fails against 5+ different users in 10 min | T1110.003 | medium |
-| 3 | `success_after_failures` | A login succeeds from an IP with 5+ failures in the 10 min before | T1110, T1078 | high |
+| 3 | `success_after_failures` | A login succeeds from an IP that (a) had 5+ failures in the 10 min before, or (b) fired rule 1, 2 or 4 in the 24 h before | T1110, T1078 | high |
 | 4 | `invalid_user_enumeration` | One IP tries 5+ different non-existent users in 10 min | T1110.001 | medium |
-| 5 | `root_login_attempt` | 3+ failed root logins from one IP in 10 min / any root success | T1110.001 / T1078.003 | medium / high |
+| 5a | `root_login_success` | Any successful root login (one alert per IP per 60 min) | T1078.003 | critical |
+| 5b | `root_login_attempt` | One IP fails 5+ root logins in 10 min | T1110.001 | low |
 | 6 | `distributed_attack_on_user` | 5+ different IPs fail against one user in 30 min | T1110.001 | medium |
-| 7 | `preauth_disconnect_flood` | One IP drops 20+ connections before login in 5 min | T1046 (unconfirmed) | low |
+| 7 | `preauth_disconnect_flood` | One IP drops 20+ connections before login in 5 min | T1595 | low |
+
+In rule 3, a failure in the same second as the success only counts if it is earlier in the same file.
 
 Alerts per rule (year 2024):
 
 | Rule | 2k sample | Full log |
 |------|----------:|---------:|
-| 1 ssh_brute_force | 7 | 502 |
+| 1 ssh_brute_force | 7 | 704 |
 | 2 password_spraying | 5 | 295 |
-| 3 success_after_failures | 0 | 0 |
+| 3 success_after_failures | 0 | 1 |
 | 4 invalid_user_enumeration | 5 | 271 |
-| 5 root_login_attempt | 6 | 513 |
-| 6 distributed_attack_on_user | 0 | 60 |
-| 7 preauth_disconnect_flood | 4 | 283 |
-| **Total** | **27** | **1,924** |
+| 5a root_login_success | 0 | 0 |
+| 5b root_login_attempt | 7 | 814 |
+| 6 distributed_attack_on_user | 0 | 69 |
+| 7 preauth_disconnect_flood | 4 | 553 |
+| **Total** | **28** | **2,707** |
 
 ## Correlation (incidents)
 
 `python -m soc.correlate <db>` groups the saved alerts into incidents and replaces the `incidents` table.
-Settings live in `soc/correlate/config.py`; `--gap-minutes` changes the time gap for one run.
+Settings live in `soc/correlate/config.py`; `--window-hours` changes the incident window for one run.
 
-- **Grouping:** alerts for the same `src_ip` join one incident when they overlap or the gap between them is
-  30 minutes or less. Rule 6 (distributed attack on one user) is grouped by **user** instead, and is not
-  chained into IP incidents, so one popular target like `root` cannot pull hundreds of IPs into one incident.
-  The IPs involved are still listed. So one attacker doing brute force + spraying + enumeration is **one** incident.
+- **Grouping:** alerts for the same `src_ip` join one incident if they start within **24 hours** of the
+  incident's first alert; the next alert after that opens a new incident. Rule 6 (distributed attack on one
+  user) is grouped by **user** instead, and is not chained into IP incidents, so one popular target like
+  `root` cannot pull hundreds of IPs into one incident (the IPs involved are still listed).
+  So one attacker doing brute force + spraying + enumeration is **one** incident.
 - **Fields:** `title`, `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`,
-  `src_ips`, `users` (every IP and user name in the evidence), `rules`, `mitre`, `alert_ids`, `line_nos`, `event_ids`.
+  `src_ips`, `users` (every IP and user name in the evidence), `rules`, `mitre`, `alert_ids`, and `evidence`
+  (`{"event_id", "source_file", "line_no"}` for every line).
 - **Severity score (1–10):** points of the most severe alert (low 2, medium 4, high 7), plus 1 for each extra
-  different rule (at most +3), capped at 9. Any rule 3 alert (login success after failures) or any successful
-  root login makes it **critical (10)**. Labels: 1–3 low, 4–6 medium, 7–9 high, 10 critical.
-  Example: brute force + spraying + enumeration = 4 + 2 = 6, medium; add failed root logins = 7, high.
+  different rule (at most +3), capped at 9. Any rule 3 alert (login success after failures) or rule 5a alert
+  (successful root login) makes it **critical (10)**. Labels: 1–3 low, 4–6 medium, 7–9 high, 10 critical.
+  Example: brute force + spraying + enumeration = 4 + 2 = 6, medium; add a pre-login flood = 7, high.
 - Re-running `python -m soc.detect` deletes old incidents (their alert ids would be stale); run correlate again.
 
-Incidents by severity (year 2024, default 30-min gap):
+Incidents by severity (year 2024, default 24 h window):
 
 | Severity | 2k sample | Full log |
 |----------|----------:|---------:|
-| critical | 0 | 0 |
-| high | 3 | 203 |
-| medium | 6 | 526 |
-| low | 0 | 0 |
-| **Total** | **9** (from 27 alerts) | **729** (from 1,924 alerts) |
+| critical | 0 | 1 |
+| high | 3 | 151 |
+| medium | 3 | 254 |
+| low | 4 | 306 |
+| **Total** | **10** (from 28 alerts) | **712** (from 2,707 alerts) |
 
-No incident is critical because rule 3 never fires and no root login succeeds in this data (see DEVLOG).
+The one critical incident is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after
+5 failed logins in 2 minutes, 2 of them from one `message repeated 2 times` line. It looks like a person
+mistyping a password, but rule 3 cannot tell. All low incidents are failed root logins alone (rule 5b).
 
 ## Data and license
 

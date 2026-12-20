@@ -124,7 +124,8 @@ def save_alerts(conn: sqlite3.Connection, alerts: list[Alert]) -> int:
 
 def evidence_to_json(evidence: list[Evidence]) -> str:
     """Evidence as JSON: [{"event_id": 7, "source_file": "x.log", "line_no": 12}, ...]."""
-    return json.dumps([item._asdict() for item in evidence])
+    # Compact separators: the full log has hundreds of thousands of evidence items.
+    return json.dumps([item._asdict() for item in evidence], separators=(",", ":"))
 
 
 def evidence_from_json(text: str) -> list[Evidence]:
