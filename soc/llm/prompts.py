@@ -86,6 +86,10 @@ RULES FOR YOUR ANSWER:
 - Cite evidence by its numeric event ID: the number after "E" in a tag like [E123]. Only cite IDs
   that appear in the evidence block. Every claim needs at least one citation.
 - Keep the severity you are given. Explain why it fits; do not change it.
+- If "first_seen_user_ip" is true, say that this was the first successful login seen in these logs
+  for that user from that IP, which makes a break-in more likely. If it is false, say the user had
+  logged in from that IP before, so it may be the real user mistyping a password. If it is null,
+  do not mention it.
 - Write for a beginner: short sentences, explain terms like "brute force" in a few words.
 - Reply with exactly one JSON object and nothing else (no markdown, no code fences), with these keys:
 {ANSWER_SCHEMA}"""
@@ -225,6 +229,7 @@ def incident_metadata(incident: Incident, lines: list[EvidenceLine], alerts: lis
         "mitre_attack": incident.mitre,
         "source_ips": _capped(incident.src_ips),
         "user_names": _capped(incident.users),
+        "first_seen_user_ip": first_seen_user_ip(alerts),
         "alerts": _capped(alerts),
         "evidence_totals": {
             "log_lines": len(lines),
@@ -272,20 +277,42 @@ def build_prompt(incident: Incident, lines: list[EvidenceLine], alerts: list[dic
     )
 
 
+OPTIONAL_ALERT_COLUMNS = ("n_fail", "first_seen_user_ip")  # rule-3 extras; NULL for other rules
+
+
 def load_alert_summaries(conn: sqlite3.Connection, alert_ids: list[int]) -> list[dict]:
-    """The incident's alerts as small dicts (no evidence lists, which can be huge)."""
+    """The incident's alerts as small dicts (no evidence lists, which can be huge).
+
+    Rule-3 alerts also carry ``n_fail`` and ``first_seen_user_ip`` when the
+    database has those columns.
+    """
+    have = {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}
+    extra = [name for name in OPTIONAL_ALERT_COLUMNS if name in have]
+    columns = ["rule", "severity", "window_start", "window_end", "attempt_count", "description", *extra]
     found = []
     for start in range(0, len(alert_ids), 500):
         chunk = alert_ids[start:start + 500]
         placeholders = ", ".join("?" for _ in chunk)
-        found += conn.execute(
-            "SELECT rule, severity, window_start, window_end, attempt_count, description "
-            f"FROM alerts WHERE id IN ({placeholders})", chunk,
-        ).fetchall()
-    found.sort(key=lambda row: (row[2], row[0]))
-    return [{"rule": rule, "severity": severity, "start": start, "end": end, "attempts": attempts,
-             "description": description}
-            for rule, severity, start, end, attempts, description in found]
+        cursor = conn.execute(f"SELECT {', '.join(columns)} FROM alerts WHERE id IN ({placeholders})", chunk)
+        found += [dict(zip(columns, tuple(row))) for row in cursor]
+    found.sort(key=lambda row: (row["window_start"], row["rule"]))
+    alerts = []
+    for row in found:
+        item = {"rule": row["rule"], "severity": row["severity"], "start": row["window_start"],
+                "end": row["window_end"], "attempts": row["attempt_count"], "description": row["description"]}
+        if row.get("n_fail") is not None:
+            item["failures_before_success"] = row["n_fail"]
+        if row.get("first_seen_user_ip") is not None:
+            item["first_seen_user_ip"] = bool(row["first_seen_user_ip"])
+        alerts.append(item)
+    return alerts
+
+
+def first_seen_user_ip(alerts: list[dict]) -> bool | None:
+    """True if any rule-3 alert is the user's first successful login from that IP; None if unknown."""
+    flags = [alert["first_seen_user_ip"] for alert in alerts
+             if alert["rule"] == "success_after_failures" and "first_seen_user_ip" in alert]
+    return any(flags) if flags else None
 
 
 def prompt_for_incident(conn: sqlite3.Connection, incident: Incident,

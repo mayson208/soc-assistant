@@ -6,7 +6,8 @@
     python -m soc.llm data/soc.db --backend fake       # pretend model, for trying it out free
 
 Calling a real model costs money, so by default only the 5 worst incidents
-that have no valid summary yet are sent. Exit code 2 means at least one
+that have no valid summary of their current evidence are sent. Incidents that
+correlation marked as noise are skipped. Exit code 2 means at least one
 summary failed its checks twice and was saved as invalid.
 """
 
@@ -22,7 +23,7 @@ from soc.correlate import load_incidents
 from soc.db import connect
 from soc.llm.client import BACKENDS, LLMError, make_client
 from soc.llm.prompts import prompt_for_incident
-from soc.llm.summaries import save_summary, summarize_prompt, valid_summary_ids
+from soc.llm.summaries import has_current_valid_summary, is_noise, summarize_incident
 
 DEFAULT_LIMIT = 5
 
@@ -36,7 +37,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="most incidents to summarize, worst first (default: %(default)s)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the prompts that would be sent; call no model, save nothing")
-    parser.add_argument("--force", action="store_true", help="redo incidents that already have a valid summary")
+    parser.add_argument("--force", action="store_true",
+                        help="redo incidents that already have a valid summary (and allow a noise incident with --incident)")
     parser.add_argument("--backend", choices=BACKENDS, help="model backend (default: SOC_LLM_BACKEND or anthropic)")
     parser.add_argument("--model", help="model id (default: SOC_LLM_MODEL or claude-sonnet-5-5)")
     args = parser.parse_args(argv)
@@ -58,13 +60,18 @@ def main(argv: list[str] | None = None) -> int:
             if not chosen:
                 print(f"No incident with id {args.incident}.", file=sys.stderr)
                 return 1
+            if is_noise(chosen[0]) and not args.force:
+                print(f"Incident {args.incident} is marked as noise and is not summarized (use --force).")
+                return 0
         else:
-            done = set() if args.force or args.dry_run else valid_summary_ids(conn)
-            todo = sorted((inc for inc in incidents if inc.id not in done),
-                          key=lambda inc: (-inc.score, inc.start_time, inc.id))
+            todo = [inc for inc in incidents if not is_noise(inc)]
+            if not (args.force or args.dry_run):
+                todo = [inc for inc in todo if not has_current_valid_summary(conn, inc)]
+            todo.sort(key=lambda inc: (-inc.score, inc.start_time, inc.id))
             chosen = todo[: args.limit]
             if not chosen:
-                print("Every incident already has a valid summary (use --force to redo).")
+                print("Nothing to summarize: every incident is noise or already has a valid summary "
+                      "(use --force to redo).")
                 return 0
 
         if args.dry_run:
@@ -78,8 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Summarizing {len(chosen)} incident(s) with {client.name}")
         invalid = 0
         for incident in chosen:
-            result = summarize_prompt(prompt_for_incident(conn, incident), client)
-            save_summary(conn, result)
+            result = summarize_incident(conn, incident, client)
             lines = f"{result.shown_lines}/{result.total_lines} lines"
             if result.valid:
                 print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}): "

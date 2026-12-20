@@ -10,6 +10,7 @@ not stored as a summary (only as ``raw_response`` for debugging).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass, field
@@ -22,12 +23,68 @@ from soc.llm.validate import Summary, parse_summary
 
 MAX_ATTEMPTS = 2  # the first try plus one retry
 
+# The summaries table belongs to this step, so it is created here (soc/db.py
+# owns events, alerts and incidents). Summaries are keyed on incident_key, not
+# incidents.id: ids change every time python -m soc.correlate runs, the key
+# (sha1 of group_key + start_time) does not. evidence_hash says which version
+# of the incident a summary describes, so a changed incident is summarized again.
+SUMMARIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS summaries (
+    id            INTEGER PRIMARY KEY,
+    incident_key  TEXT NOT NULL UNIQUE,  -- incidents.incident_key
+    incident_id   INTEGER,           -- incidents.id when summarized (changes on re-correlation)
+    evidence_hash TEXT NOT NULL,     -- sha1 of the incident's alert and event ids
+    status        TEXT NOT NULL,     -- valid, or invalid (failed checks twice; text not stored)
+    model         TEXT NOT NULL,     -- e.g. anthropic:claude-sonnet-5-5 or fake
+    title         TEXT,              -- title .. claims are NULL when status = invalid
+    summary       TEXT,
+    severity_explanation TEXT,
+    next_steps    TEXT,              -- JSON list of strings
+    claims        TEXT,              -- JSON list of {"text", "event_ids"}
+    cited_event_ids TEXT NOT NULL,   -- JSON list of every cited events.id
+    errors        TEXT NOT NULL,     -- JSON list of reasons the last answer was rejected
+    attempts      INTEGER NOT NULL,  -- model calls made (1 or 2)
+    shown_lines   INTEGER NOT NULL,  -- evidence lines put in the prompt
+    total_lines   INTEGER NOT NULL,  -- evidence lines in the incident
+    raw_response  TEXT,              -- the last reply as received, for debugging
+    created_at    TEXT NOT NULL      -- ISO 8601 UTC
+);
+"""
+
+
+def ensure_summaries_table(conn: sqlite3.Connection) -> None:
+    """Create the summaries table if missing (an early layout without incident_key is replaced)."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(summaries)")}
+    with conn:
+        if columns and "incident_key" not in columns:
+            conn.execute("DROP TABLE summaries")
+        conn.executescript(SUMMARIES_SCHEMA)
+
+
+def incident_key(incident: Incident) -> str:
+    """The incident's stable key (from soc.correlate; computed the same way if missing)."""
+    key = getattr(incident, "incident_key", None)
+    if key:
+        return key
+    return hashlib.sha1(f"{incident.group_key}{incident.start_time}".encode()).hexdigest()
+
+
+def evidence_hash(incident: Incident) -> str:
+    """Changes when the incident gains or loses alerts or evidence lines."""
+    text = json.dumps([sorted(incident.alert_ids), sorted(incident.event_ids)])
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
+def is_noise(incident: Incident) -> bool:
+    """Incidents marked as noise by correlation are not sent to the model."""
+    return bool(getattr(incident, "noise", False))
+
 
 @dataclass
 class SummaryResult:
     """The outcome for one incident, valid or not."""
 
-    incident_id: int
+    incident_id: int | None
     status: str            # "valid" or "invalid"
     model: str
     summary: Summary | None
@@ -36,6 +93,8 @@ class SummaryResult:
     shown_lines: int = 0
     total_lines: int = 0
     raw_response: str | None = None
+    incident_key: str | None = None
+    evidence_hash: str | None = None
 
     @property
     def valid(self) -> bool:
@@ -73,6 +132,8 @@ def summarize_incident(conn: sqlite3.Connection, incident: Incident, client: LLM
                        save: bool = True) -> SummaryResult:
     """Build the prompt for one incident, get a checked summary, and save it."""
     result = summarize_prompt(prompt_for_incident(conn, incident), client)
+    result.incident_key = incident_key(incident)
+    result.evidence_hash = evidence_hash(incident)
     if save:
         save_summary(conn, result)
     return result
@@ -81,15 +142,19 @@ def summarize_incident(conn: sqlite3.Connection, incident: Incident, client: LLM
 # ---------- database ----------
 
 def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
-    """Insert or replace the summary for one incident."""
+    """Insert or replace the summary for one incident (matched on incident_key)."""
+    if not result.incident_key or not result.evidence_hash:
+        raise ValueError("Set incident_key and evidence_hash before saving (summarize_incident does).")
+    ensure_summaries_table(conn)
     s = result.summary
     with conn:
         conn.execute(
-            """INSERT INTO summaries (incident_id, status, model, title, summary, severity_explanation,
-                   next_steps, claims, cited_event_ids, errors, attempts, shown_lines, total_lines,
-                   raw_response, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (incident_id) DO UPDATE SET
+            """INSERT INTO summaries (incident_key, incident_id, evidence_hash, status, model, title, summary,
+                   severity_explanation, next_steps, claims, cited_event_ids, errors, attempts,
+                   shown_lines, total_lines, raw_response, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (incident_key) DO UPDATE SET
+                   incident_id = excluded.incident_id, evidence_hash = excluded.evidence_hash,
                    status = excluded.status, model = excluded.model, title = excluded.title,
                    summary = excluded.summary, severity_explanation = excluded.severity_explanation,
                    next_steps = excluded.next_steps, claims = excluded.claims,
@@ -98,7 +163,7 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
                    total_lines = excluded.total_lines, raw_response = excluded.raw_response,
                    created_at = excluded.created_at""",
             (
-                result.incident_id, result.status, result.model,
+                result.incident_key, result.incident_id, result.evidence_hash, result.status, result.model,
                 s.title if s else None, s.summary if s else None, s.severity_explanation if s else None,
                 json.dumps(s.next_steps) if s else None, json.dumps(s.claims) if s else None,
                 json.dumps(s.cited_event_ids if s else []), json.dumps(result.errors),
@@ -108,19 +173,25 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
         )
 
 
-def load_summary(conn: sqlite3.Connection, incident_id: int) -> dict | None:
-    """The saved summary row for an incident as a dict (JSON columns decoded), or None."""
-    row = conn.execute("SELECT * FROM summaries WHERE incident_id = ?", (incident_id,)).fetchone()
+def load_summary(conn: sqlite3.Connection, incident: Incident) -> dict | None:
+    """The saved summary for an incident as a dict (JSON columns decoded), or None.
+
+    ``stale`` is True when the incident changed (new alerts or lines) since it was summarized.
+    """
+    ensure_summaries_table(conn)
+    cursor = conn.execute("SELECT * FROM summaries WHERE incident_key = ?", (incident_key(incident),))
+    row = cursor.fetchone()
     if row is None:
         return None
-    values = dict(zip([column[0] for column in conn.execute("SELECT * FROM summaries LIMIT 0").description],
-                      tuple(row)))
+    values = dict(zip([column[0] for column in cursor.description], tuple(row)))
     for name in ("next_steps", "claims", "cited_event_ids", "errors"):
         if values[name] is not None:
             values[name] = json.loads(values[name])
+    values["stale"] = values["evidence_hash"] != evidence_hash(incident)
     return values
 
 
-def valid_summary_ids(conn: sqlite3.Connection) -> set[int]:
-    """Incident ids that already have a valid summary."""
-    return {row[0] for row in conn.execute("SELECT incident_id FROM summaries WHERE status = 'valid'")}
+def has_current_valid_summary(conn: sqlite3.Connection, incident: Incident) -> bool:
+    """True if the incident has a valid summary of its current evidence."""
+    saved = load_summary(conn, incident)
+    return bool(saved) and saved["status"] == "valid" and not saved["stale"]

@@ -7,10 +7,12 @@ it must be valid JSON and may only cite evidence lines of its own incident.
 from soc.llm.client import AnthropicLLM, FakeLLM, LLMClient, LLMError, make_client
 from soc.llm.prompts import IncidentPrompt, build_prompt, prompt_for_incident
 from soc.llm.summaries import (
-    SummaryResult, load_summary, save_summary, summarize_incident, summarize_prompt,
+    SummaryResult, ensure_summaries_table, has_current_valid_summary, incident_key, is_noise, load_summary,
+    save_summary, summarize_incident, summarize_prompt,
 )
 from soc.llm.validate import Summary, parse_summary
 
 __all__ = ["AnthropicLLM", "FakeLLM", "IncidentPrompt", "LLMClient", "LLMError", "Summary",
-           "SummaryResult", "build_prompt", "load_summary", "make_client", "parse_summary",
+           "SummaryResult", "build_prompt", "ensure_summaries_table", "has_current_valid_summary",
+           "incident_key", "is_noise", "load_summary", "make_client", "parse_summary",
            "prompt_for_incident", "save_summary", "summarize_incident", "summarize_prompt"]
