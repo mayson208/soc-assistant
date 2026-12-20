@@ -50,3 +50,19 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
   The single success in the sample (line 956, `fztu`) has no failures from its IP at all.
 - No root login ever succeeds in this data, so rule 5 only produces the "failed root logins" variant.
 - Known gap: `message repeated 5 times: [ Failed password ...]` counts as one failure, not five.
+
+## Step 3 — Correlation (2026-12-20)
+
+- `soc/correlate/` groups alerts into incidents: same `src_ip` (or same user for rule 6), overlapping or
+  at most 30 min apart (configurable). Saved to an `incidents` table; `python -m soc.correlate <db>`.
+- Severity score is a documented simple formula (max alert points + 1 per extra rule, capped), with rule 3 or
+  any root success forcing **critical**. Settings in `soc/correlate/config.py`.
+- Results (year 2024): 2k sample 27 alerts → 9 incidents (3 high, 6 medium). Full log 1,924 alerts →
+  729 incidents (203 high, 526 medium, 0 critical, 0 low). 54 of them are rule-6 incidents keyed by user
+  (35 on `root`, 19 on `admin`). 296 incidents have one rule, 127 have five.
+- Design choice: rule-6 incidents are not chained into IP incidents. Chaining would let `root` (attacked by
+  hundreds of IPs) merge most of the full log into a few giant incidents.
+- Long, steady attacks become long incidents: the biggest (183.63.110.206) runs ~15 hours with 34,680
+  evidence lines, because a 30-min gap is never reached. A later step may want a maximum incident length.
+- Bug avoided: re-running detection replaces alerts with new ids, which would leave incidents pointing at
+  the wrong alerts. `save_alerts` now deletes incidents too.

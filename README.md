@@ -6,7 +6,7 @@ Every conclusion cites the exact log lines behind it.
 
 **Design rule:** rules find the attacks; the AI only explains them.
 
-> Status: steps 0–2 done (setup, ingest, detection). Correlation, AI summaries, RAG and the PyQt5 UI come next.
+> Status: steps 0–3 done (setup, ingest, detection, correlation). AI summaries, RAG and the PyQt5 UI come next.
 
 ## Quick start
 
@@ -20,6 +20,7 @@ pip install -r requirements.txt
 python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into data/samples/
 python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
 python -m soc.detect data/soc.db  # run the 7 detection rules, save alerts
+python -m soc.correlate data/soc.db  # group alerts into incidents
 ```
 
 On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
@@ -109,6 +110,35 @@ Alerts per rule (year 2024):
 | 6 distributed_attack_on_user | 0 | 60 |
 | 7 preauth_disconnect_flood | 4 | 283 |
 | **Total** | **27** | **1,924** |
+
+## Correlation (incidents)
+
+`python -m soc.correlate <db>` groups the saved alerts into incidents and replaces the `incidents` table.
+Settings live in `soc/correlate/config.py`; `--gap-minutes` changes the time gap for one run.
+
+- **Grouping:** alerts for the same `src_ip` join one incident when they overlap or the gap between them is
+  30 minutes or less. Rule 6 (distributed attack on one user) is grouped by **user** instead, and is not
+  chained into IP incidents, so one popular target like `root` cannot pull hundreds of IPs into one incident.
+  The IPs involved are still listed. So one attacker doing brute force + spraying + enumeration is **one** incident.
+- **Fields:** `title`, `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`,
+  `src_ips`, `users` (every IP and user name in the evidence), `rules`, `mitre`, `alert_ids`, `line_nos`, `event_ids`.
+- **Severity score (1–10):** points of the most severe alert (low 2, medium 4, high 7), plus 1 for each extra
+  different rule (at most +3), capped at 9. Any rule 3 alert (login success after failures) or any successful
+  root login makes it **critical (10)**. Labels: 1–3 low, 4–6 medium, 7–9 high, 10 critical.
+  Example: brute force + spraying + enumeration = 4 + 2 = 6, medium; add failed root logins = 7, high.
+- Re-running `python -m soc.detect` deletes old incidents (their alert ids would be stale); run correlate again.
+
+Incidents by severity (year 2024, default 30-min gap):
+
+| Severity | 2k sample | Full log |
+|----------|----------:|---------:|
+| critical | 0 | 0 |
+| high | 3 | 203 |
+| medium | 6 | 526 |
+| low | 0 | 0 |
+| **Total** | **9** (from 27 alerts) | **729** (from 1,924 alerts) |
+
+No incident is critical because rule 3 never fires and no root login succeeds in this data (see DEVLOG).
 
 ## Data and license
 
