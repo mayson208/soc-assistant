@@ -19,6 +19,9 @@ python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into da
 python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
 ```
 
+On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
+auth_success 1, and 0 unparsed lines.
+
 Add `--full` to `download_data.py` to also fetch the full 655k-line OpenSSH log (~70 MB) from Zenodo.
 
 ## Running tests

@@ -56,7 +56,7 @@ def safe_extract(archive: Path, out_dir: Path) -> None:
                 raise ValueError(f"Unsafe path in archive: {member.name}")
             if not (member.isfile() or member.isdir()):
                 raise ValueError(f"Refusing non-regular archive member: {member.name}")
-        tar.extractall(out_dir)
+        tar.extractall(out_dir, filter="data")  # extra safety (Python 3.12+)
     print(f"Extracted {archive.name} into {out_dir}")
 
 
