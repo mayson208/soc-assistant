@@ -5,7 +5,11 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, tzinfo
+from pathlib import Path
 from zoneinfo import ZoneInfo
+
+# The project's data folder. Files inside it are named relative to it.
+DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 # Every event_type the ingest step can produce.
 EVENT_TYPES = (
@@ -18,7 +22,8 @@ EVENT_TYPES = (
 )
 
 # Text values that mean "no value" in CSV files (compared lower-case).
-MISSING_VALUES = {"", "nan", "null", "none", "n/a"}
+# Kept short on purpose: a user really named "none" must stay "none".
+MISSING_VALUES = {"", "nan", "null"}
 
 
 @dataclass
@@ -53,16 +58,21 @@ def get_tz(name: str) -> tzinfo:
         raise ValueError(f"Unknown time zone: {name!r}") from exc
 
 
-def to_utc_iso(dt: datetime, default_tz: tzinfo = timezone.utc) -> str:
+def to_utc_iso(dt: datetime, default_tz: tzinfo = timezone.utc) -> str | None:
     """Convert a datetime to an ISO 8601 UTC string with millisecond precision.
 
     Naive datetimes (no time zone) are assumed to be in ``default_tz``.
     The fixed format keeps timestamps sortable as plain text.
+    Returns None if the time cannot be shown in UTC (e.g. year 1 at +01:00).
     """
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=default_tz)
-    dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    try:
+        dt = dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
+    # isoformat always writes a 4-digit year (strftime does not on Windows).
+    return dt.replace(tzinfo=None).isoformat(timespec="milliseconds") + "Z"
 
 
 def parse_iso_timestamp(text: str, default_tz: tzinfo = timezone.utc) -> str | None:
@@ -76,6 +86,27 @@ def parse_iso_timestamp(text: str, default_tz: tzinfo = timezone.utc) -> str | N
     except ValueError:
         return None
     return to_utc_iso(dt, default_tz)
+
+
+def source_name(path: Path) -> str:
+    """The name stored in source_file and shown in citations.
+
+    Files inside the project's data folder get a path relative to it
+    (e.g. 'samples/OpenSSH_2k.log'); other files get just their file name.
+    Absolute paths are avoided so no user name or folder layout leaks out.
+    """
+    full = path.resolve()
+    if full.is_relative_to(DATA_DIR):
+        return full.relative_to(DATA_DIR).as_posix()
+    return full.name
+
+
+def unparsed_event(raw: str, line_no: int, source: str) -> Event:
+    """An Event for an entry we could not read. The raw text is kept."""
+    return Event(
+        timestamp=None, src_ip=None, dst_ip=None, user=None,
+        event_type="unparsed", raw=raw, line_no=line_no, source_file=source, host=None,
+    )
 
 
 def clean_value(value: str | None) -> str | None:

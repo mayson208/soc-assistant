@@ -20,8 +20,11 @@ CREATE TABLE IF NOT EXISTS events (
     event_type  TEXT NOT NULL,     -- auth_fail, auth_success, invalid_user, preauth_disconnect, other, unparsed
     raw         TEXT NOT NULL,     -- the original log text, unchanged
     line_no     INTEGER NOT NULL,  -- physical line where the entry starts (1-based)
-    source_file TEXT NOT NULL,
-    UNIQUE (source_file, line_no)  -- loading the same file twice adds no duplicates
+    source_file TEXT NOT NULL,     -- file name, or path relative to the data folder
+    raw_hash    TEXT NOT NULL,     -- short SHA-256 of raw
+    -- Loading the same file twice adds no duplicates. raw_hash is part of the key
+    -- so a rotated/rewritten file with the same name still gets its new lines stored.
+    UNIQUE (source_file, line_no, raw_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_src_ip ON events (src_ip);
@@ -57,9 +60,18 @@ def connect(path: str | Path = ":memory:") -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Create the tables and indexes if they are missing."""
+    """Create the tables and indexes if they are missing.
+
+    Raises RuntimeError for a database made by an older version of this app.
+    """
     conn.executescript(SCHEMA)
     conn.commit()
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    if "raw_hash" not in columns:
+        raise RuntimeError(
+            "This database was made by an older version (no raw_hash column). "
+            "Delete it and load the logs again."
+        )
 
 
 def count_by_event_type(conn: sqlite3.Connection) -> dict[str, int]:

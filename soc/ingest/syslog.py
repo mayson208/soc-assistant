@@ -9,7 +9,7 @@ Supported line formats:
 Rules:
   - line_no is the physical line where an entry starts (1-based).
   - A line starting with a space or tab continues the previous entry.
-  - Blank lines are skipped (and counted in the log message).
+  - Blank lines are skipped (and counted in the log message) and end the current entry.
   - Lines that cannot be read become event_type "unparsed"; nothing is dropped.
 """
 
@@ -21,7 +21,7 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 
 from soc.ingest.classify import classify_message, extract_ip, extract_user
-from soc.ingest.events import Event, get_tz, parse_iso_timestamp, to_utc_iso
+from soc.ingest.events import Event, get_tz, parse_iso_timestamp, source_name, to_utc_iso, unparsed_event
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +83,7 @@ def parse_syslog(path: str | Path, year: int, default_tz: str = "UTC") -> list[E
     if not path.is_file():
         raise FileNotFoundError(f"No such log file: {path}")
     tz = get_tz(default_tz)
-    source = _source_name(path)
+    source = source_name(path)
     years = _YearTracker(year)
 
     events: list[Event] = []
@@ -97,11 +97,6 @@ def parse_syslog(path: str | Path, year: int, default_tz: str = "UTC") -> list[E
     unparsed = sum(1 for e in events if e.event_type == "unparsed")
     log.info("%s: %d entries, %d unparsed, %d blank lines skipped", path.name, len(events), unparsed, blank)
     return events
-
-
-def _source_name(path: Path) -> str:
-    """The value stored in source_file: the absolute path with forward slashes."""
-    return path.resolve().as_posix()
 
 
 def _read_entries(path: Path):
@@ -118,6 +113,10 @@ def _read_entries(path: Path):
         for line_no, line in enumerate(fh, start=1):
             line = line.rstrip("\r\n")
             if not line.strip():
+                # A blank line ends the current entry, so nothing is joined across it.
+                if current_lines:
+                    yield current_no, "\n".join(current_lines)
+                    current_lines = []
                 yield line_no, None
                 continue
             if line[0] in " \t" and current_lines:
@@ -135,7 +134,7 @@ def _parse_entry(raw: str, line_no: int, source: str, years: _YearTracker, tz: t
     first_line, _, rest = raw.partition("\n")
     parsed = _parse_header(first_line, years, tz)
     if parsed is None:
-        return _unparsed(raw, line_no, source)
+        return unparsed_event(raw, line_no, source)
 
     timestamp, host, msg = parsed
     if rest:
@@ -185,11 +184,3 @@ def _rfc3164_timestamp(mon: str, day: str, time: str, years: _YearTracker, tz: t
         return None  # e.g. "Feb 30" or "25:61:00"
     years.remember(month)  # only valid lines move the year forward
     return to_utc_iso(dt, tz)
-
-
-def _unparsed(raw: str, line_no: int, source: str) -> Event:
-    """An Event for a line we could not read. The raw text is kept."""
-    return Event(
-        timestamp=None, src_ip=None, dst_ip=None, user=None,
-        event_type="unparsed", raw=raw, line_no=line_no, source_file=source, host=None,
-    )

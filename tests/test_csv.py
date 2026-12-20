@@ -18,7 +18,7 @@ def test_csv_maps_columns_and_converts_to_utc():
     assert (first.host, first.src_ip, first.dst_ip, first.user) == ("web01", "203.0.113.9", "10.0.0.5", "bob")
     assert first.event_type == "auth_fail"
     assert first.line_no == 2  # line 1 is the header
-    assert first.source_file.endswith("tests/fixtures/events.csv")
+    assert first.source_file == "events.csv"  # file name only, no absolute path
 
     # +02:00 offset is converted to UTC; empty event_type is worked out from the text.
     assert second.timestamp == "2024-03-01T10:30:00.000Z"

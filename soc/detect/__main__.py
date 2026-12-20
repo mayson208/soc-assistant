@@ -26,8 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     conn = connect(args.db)
-    alerts = detect(conn)
-    conn.close()
+    try:
+        alerts = detect(conn)
+    finally:
+        conn.close()
 
     counts = Counter(alert.rule for alert in alerts)
     print(f"{len(alerts)} alerts saved to {args.db}")

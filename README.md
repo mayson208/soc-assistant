@@ -6,9 +6,11 @@ Every conclusion cites the exact log lines behind it.
 
 **Design rule:** rules find the attacks; the AI only explains them.
 
-> Status: step 1 of 9 (ingest). Detection, correlation, AI summaries, RAG and the PyQt5 UI come next.
+> Status: steps 0–2 done (setup, ingest, detection). Correlation, AI summaries, RAG and the PyQt5 UI come next.
 
 ## Quick start
+
+Needs Python 3.12 or newer.
 
 ```bash
 python -m venv .venv
@@ -17,6 +19,7 @@ pip install -r requirements.txt
 
 python scripts/download_data.py   # fetches the LogHub OpenSSH 2k sample into data/samples/
 python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
+python -m soc.detect data/soc.db  # run the 7 detection rules, save alerts
 ```
 
 On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
@@ -64,16 +67,48 @@ Every event is stored in the `events` table with these columns:
 | `event_type`  | `auth_fail`, `auth_success`, `invalid_user`, `preauth_disconnect`, `other`, or `unparsed` |
 | `raw`         | The original log text, unchanged |
 | `line_no`     | Physical line in the file where the entry starts (1-based) |
-| `source_file` | Absolute path of the file it came from |
+| `source_file` | Path relative to `data/` (e.g. `samples/OpenSSH_2k.log`), or just the file name for files elsewhere |
+| `raw_hash`    | Short SHA-256 of `raw`, part of the duplicate check |
 
 Ingest rules:
 
 - Lines that cannot be read are stored with `event_type = 'unparsed'`, never dropped.
 - Times with no time zone are treated as UTC (configurable with `default_tz`).
 - Classic syslog has no year, so you pass one in; a jump from December back to January adds a year.
-- Loading the same file twice does not create duplicates (unique on `source_file, line_no`).
+- Loading the same file twice does not create duplicates (unique on `source_file, line_no, raw_hash`).
+  A rotated or rewritten file with the same name still gets its new lines stored, and skipped rows are reported.
 - Missing values are stored as SQL `NULL`, never the text `"nan"`.
 - All SQL is parameterized; each file loads in a single transaction.
+
+## Detection rules
+
+`python -m soc.detect <db>` runs 7 rules (plain Python and Pandas, no AI) and replaces the `alerts` table.
+Thresholds live in one dict in `soc/detect/config.py`. Overlapping windows for the same IP or user merge
+into one alert. Each alert stores the rule, MITRE ATT&CK id, severity, `src_ip`/`user`, window start/end,
+and the evidence `line_nos` (plus `event_ids`, which are unique across files).
+
+| # | Rule | Fires when | MITRE | Severity |
+|---|------|------------|-------|----------|
+| 1 | `ssh_brute_force` | One IP fails 10+ logins in 5 min | T1110.001 | medium |
+| 2 | `password_spraying` | One IP fails against 5+ different users in 10 min | T1110.003 | medium |
+| 3 | `success_after_failures` | A login succeeds from an IP with 5+ failures in the 10 min before | T1110, T1078 | high |
+| 4 | `invalid_user_enumeration` | One IP tries 5+ different non-existent users in 10 min | T1110.001 | medium |
+| 5 | `root_login_attempt` | 3+ failed root logins from one IP in 10 min / any root success | T1110.001 / T1078.003 | medium / high |
+| 6 | `distributed_attack_on_user` | 5+ different IPs fail against one user in 30 min | T1110.001 | medium |
+| 7 | `preauth_disconnect_flood` | One IP drops 20+ connections before login in 5 min | T1046 (unconfirmed) | low |
+
+Alerts per rule (year 2024):
+
+| Rule | 2k sample | Full log |
+|------|----------:|---------:|
+| 1 ssh_brute_force | 7 | 502 |
+| 2 password_spraying | 5 | 295 |
+| 3 success_after_failures | 0 | 0 |
+| 4 invalid_user_enumeration | 5 | 271 |
+| 5 root_login_attempt | 6 | 513 |
+| 6 distributed_attack_on_user | 0 | 60 |
+| 7 preauth_disconnect_flood | 4 | 283 |
+| **Total** | **27** | **1,924** |
 
 ## Data and license
 

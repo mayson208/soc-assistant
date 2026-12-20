@@ -30,3 +30,23 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
   The full log runs Dec 10 → Jan 7, so the Dec→Jan year rollover matters on real data.
 - Known gap: 3 `Disconnecting: Too many authentication failures` lines have no IP in the text. The IP could be
   recovered later by matching the sshd process id (`sshd[24227]`) with earlier lines.
+
+### Step 1 fixes from QA review (2026-12-20)
+
+- Extreme years (`0001-01-01T00:00:00+01:00`) crashed the whole file; now that line becomes `unparsed`.
+- CSV fields over 128 KB crashed the parse; the limit is raised (and restored), and broken CSV rows become `unparsed`.
+- Re-loading a rotated file with the same name dropped its new lines silently. `raw_hash` is now part of
+  the duplicate key, and skipped rows are logged. Old databases must be deleted and reloaded.
+- `source_file` no longer stores the absolute path (it contained the Windows user name).
+- CSV `raw` is kept exactly as written; a user named "none" is no longer turned into NULL.
+
+## Step 2 — Detection rules (2026-12-20)
+
+- 7 rules in `soc/detect/`, thresholds in one config dict, alerts saved to an `alerts` table with evidence line numbers.
+- One sliding-window helper (`burst_windows`) handles "N events" and "N different values" rules, and merges
+  overlapping windows so a 10-minute attack gives one alert, not dozens.
+- Rule 3 (success after failures) fires **0 times** on both the sample and the full log. Checked by hand with SQL:
+  the most failures any IP had in the 10 minutes before a successful login is 4 (`curi` from 123.255.103.142).
+  The single success in the sample (line 956, `fztu`) has no failures from its IP at all.
+- No root login ever succeeds in this data, so rule 5 only produces the "failed root logins" variant.
+- Known gap: `message repeated 5 times: [ Failed password ...]` counts as one failure, not five.
