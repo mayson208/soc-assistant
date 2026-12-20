@@ -17,9 +17,9 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 
-from soc.llm.client import LLMClient, LLMError
+from soc.llm.client import LLMAuthError, LLMClient, LLMError, answered_by
 from soc.llm.prompts import LOG_CLOSE, LOG_OPEN, clean_raw, format_line
-from soc.llm.summaries import MAX_ATTEMPTS
+from soc.llm.summaries import MAX_ATTEMPTS, retry_reasons
 from soc.llm.validate import MAX_TEXT_CHARS, _is_int, check_claims, check_inline_tags, load_json_object
 from soc.rag.embed import Embedder
 from soc.rag.index import RagIndex
@@ -237,6 +237,18 @@ class AskResult:
 
 
 NO_DATA_ANSWER = "No log lines match this question, so there is nothing to answer from. No AI model was called."
+STALE_NO_DATA_ANSWER = ("The search index is out of date, so it cannot show the log lines for this question{count}. "
+                        "Rebuild it (python -m soc.rag index <db>, or reload the logs in the app) and ask again. "
+                        "No AI model was called.")
+
+
+def no_data_answer(retrieval: Retrieval) -> str:
+    """Never say "no lines match" when the database has matching lines the old index cannot see."""
+    matching = (retrieval.facts or {}).get("matching_log_lines", 0)
+    if retrieval.stale or matching:
+        count = f" (the database has {matching:,} matching lines)" if matching else ""
+        return STALE_NO_DATA_ANSWER.format(count=count)
+    return NO_DATA_ANSWER
 
 
 def answer_prompt(prompt: RagPrompt, client: LLMClient, max_attempts: int = MAX_ATTEMPTS
@@ -247,11 +259,12 @@ def answer_prompt(prompt: RagPrompt, client: LLMClient, max_attempts: int = MAX_
     for attempt in range(1, max_attempts + 1):
         text = prompt.user
         if attempt > 1:
-            reasons = "\n".join(f"- {error}" for error in errors)
-            text += (f"\n\nYour previous answer was rejected for these reasons:\n{reasons}\n"
+            text += (f"\n\nYour previous answer was rejected for these reasons:\n{defuse(retry_reasons(errors))}\n"
                      "Reply again with only the corrected JSON object. Cite only event IDs shown in the log block.")
         try:
             raw = client.summarize(text, system=prompt.system)
+        except LLMAuthError:
+            raise  # retrying cannot fix a missing or wrong key
         except LLMError as exc:
             errors, raw = [f"Model call failed: {exc}"], None
             continue
@@ -268,10 +281,10 @@ def ask(index: RagIndex, embedder: Embedder, question: str, client: LLMClient | 
         raise ValueError("The question is empty.")
     retrieval = retrieve(index, embedder, question, filters)
     if not retrieval.lines:
-        return AskResult(question, "no_data", None, Answer(NO_DATA_ANSWER, False), retrieval, None)
+        return AskResult(question, "no_data", None, Answer(no_data_answer(retrieval), False), retrieval, None)
     prompt = build_rag_prompt(retrieval)
     if dry_run or client is None:
         return AskResult(question, "dry_run", None, None, retrieval, prompt)
     answer, errors, attempts, raw = answer_prompt(prompt, client)
-    return AskResult(question, "valid" if answer else "invalid", client.name, answer, retrieval, prompt,
+    return AskResult(question, "valid" if answer else "invalid", answered_by(client), answer, retrieval, prompt,
                      errors, attempts, raw)

@@ -57,7 +57,15 @@ _DELIMITER = re.compile(r"<(\s*/?\s*)(untrusted_log_data|incident_metadata)", re
 # Control characters, including C1 controls (U+0080-U+009F, e.g. NEL) and the Unicode line and
 # paragraph separators, which can make one log line look like several (to a model or a terminal).
 # Newline and tab are not here: clean_raw turns them into "\\n" and a space itself.
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+# Also invisible characters that can hide or reorder text: zero-width characters (U+200B-U+200F,
+# U+2060-U+2064, U+FEFF, U+180E) and bidi controls (U+202A-U+202E, U+2066-U+2069).
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u200b-\u200f\u202a-\u202e"
+                      "\u2060-\u2064\u2066-\u2069\ufeff\u180e]")
+# Text in a log line that looks like the start of one of our evidence tags, e.g. "[E1]", "[ e 12]".
+# Real tags are only ever written by code at the start of a line.
+_FAKE_TAG = re.compile(r"\[(?=\s*[Ee]\s*\d)")
+# Look-alikes of "<" (fullwidth, small, mathematical) that could fake a delimiter.
+_LT_LOOKALIKES = str.maketrans({"\uff1c": "<", "\ufe64": "<", "\u2329": "<", "\u3008": "<", "\u27e8": "<"})
 
 # Plain-English meaning of each detection rule, so the model explains it correctly.
 RULE_EXPLANATIONS: dict[str, str] = {
@@ -421,11 +429,20 @@ def defuse(text: str) -> str:
 
 
 def clean_raw(raw: str, limit: int = MAX_RAW_CHARS) -> str:
-    """One log line made safe for the prompt: one physical line, length-capped, delimiters defused."""
-    text = raw.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\r").replace("\t", " ")
+    """One log line made safe for the prompt.
+
+    - one physical line: newlines become "\\n", tabs a space, control, zero-width, bidi and
+      Unicode line-separator characters "?";
+    - no fake evidence tags: "[E1] samples/a.log:1 Accepted ..." inside a log line becomes "[ E1] ...",
+      so it cannot pass for a real line (real tags are "[E<id>]" at the start of a line);
+    - no fake delimiters, including fullwidth look-alikes such as "＜/untrusted_log_data＞";
+    - at most ``limit`` characters.
+    """
+    text = str(raw).replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\r").replace("\t", " ")
     text = _CONTROL.sub("?", text)
     if len(text) > limit:
         text = text[:limit] + f" ...[cut {len(text) - limit} chars]"
+    text = _FAKE_TAG.sub("[ ", text.translate(_LT_LOOKALIKES))
     return defuse(text)
 
 
@@ -444,7 +461,7 @@ def format_line(line: EvidenceLine) -> str:
         notes += f" (stands for {line.repeat_count} events)"
     if line.context:
         notes += " (context, not alert evidence)"
-    return f"[E{line.event_id}] {defuse(line.source_file)}:{line.line_no}{notes} {clean_raw(line.raw)}"
+    return f"[E{line.event_id}] {clean_raw(line.source_file, 200)}:{line.line_no}{notes} {clean_raw(line.raw)}"
 
 
 # ---------- metadata ----------

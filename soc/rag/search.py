@@ -469,6 +469,7 @@ class Retrieval:
     incidents_total: int
     notes: list[str] = field(default_factory=list)
     filtered_out: int = 0                    # lines of the chosen chunks left out because they fail the filters
+    stale: str | None = None                 # why the index no longer matches the events table, if it does not
 
     @property
     def context_lines(self) -> int:
@@ -490,6 +491,11 @@ def retrieve(index: RagIndex, embedder: Embedder, question: str, filters: Filter
     conn = index.conn
     filters = merge_filters(parse_question(conn, question), filters)
     notes: list[str] = []
+    # Checked here (not only in the CLI) so every caller, e.g. the desktop app, hears about it.
+    stale = index.stale_reason()
+    if stale:
+        notes.append(f"The search index is out of date: {stale}. Log lines added after indexing cannot be "
+                     "found by the search; the facts are counted from the database and are current.")
 
     candidates = candidate_chunks(conn, filters)
     if not candidates and filters.event_types and filters.has_entity():
@@ -525,4 +531,4 @@ def retrieve(index: RagIndex, embedder: Embedder, question: str, filters: Filter
     shown, n_matching, filtered_out = select_filtered_lines(conn, load_lines(conn, event_ids), filters, max_lines)
     incidents, incidents_total = matching_incidents(conn, filters, hits)
     return Retrieval(question, filters, facts, hits, shown, n_matching, len(candidates), incidents,
-                     incidents_total, notes, filtered_out)
+                     incidents_total, notes, filtered_out, stale)

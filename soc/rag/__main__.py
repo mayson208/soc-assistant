@@ -21,7 +21,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from soc.db import connect
-from soc.llm.client import BACKENDS, LLMError, make_client
+from soc.llm.client import BACKENDS, LLMAuthError, LLMError, make_client
 from soc.llm.prompts import clean_raw, terminal_safe
 from soc.rag.ask import AskResult, ask
 from soc.rag.embed import DEFAULT_EMBEDDER, make_embedder
@@ -101,9 +101,6 @@ def _ask(conn, args, vectors: Path, parser) -> int:
     except RagIndexError as exc:
         print(exc, file=sys.stderr)
         return 1
-    stale = index.stale_reason()
-    if stale:
-        print(f"Warning: {stale}.", file=sys.stderr)
     embedder = make_embedder(index.embedder_name)
 
     client = None
@@ -117,6 +114,9 @@ def _ask(conn, args, vectors: Path, parser) -> int:
         result = ask(index, embedder, args.question, client, filters, dry_run=args.dry_run)
     except ValueError as exc:
         parser.error(str(exc))
+    except LLMAuthError as exc:
+        print(f"Stopped: {exc}", file=sys.stderr)
+        return 1
     return _print_result(result)
 
 

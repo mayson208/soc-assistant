@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 
 from soc.correlate import load_incidents
 from soc.db import connect
-from soc.llm.client import BACKENDS, LLMError, make_client
+from soc.llm.client import BACKENDS, LLMAuthError, LLMError, make_client
 from soc.llm.prompts import prompt_for_incident, terminal_safe
 from soc.llm.summaries import has_current_valid_summary, is_noise, summarize_incident
 
@@ -85,14 +85,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Summarizing {len(chosen)} incident(s) with {client.name}")
         invalid = 0
         for incident in chosen:
-            result = summarize_incident(conn, incident, client)
+            try:
+                result = summarize_incident(conn, incident, client)
+            except LLMAuthError as exc:  # the same for every incident: stop now, nothing is saved
+                print(f"Stopped: {exc}", file=sys.stderr)
+                return 1
             lines = f"{result.shown_lines}/{result.total_lines} lines"
             if result.valid:
-                print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}): "
-                      f"{terminal_safe(result.summary.title)}")
+                print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}, "
+                      f"{result.model}): {terminal_safe(result.summary.title)}")
             else:
                 invalid += 1
-                print(f"- #{incident.id} [{incident.severity}] INVALID after {result.attempts} calls: "
+                kept = " (kept the earlier valid summary)" if result.kept_previous else ""
+                print(f"- #{incident.id} [{incident.severity}] INVALID after {result.attempts} calls{kept}: "
                       f"{terminal_safe('; '.join(result.errors))}")
         print(f"{len(chosen) - invalid} valid, {invalid} invalid. Saved to {args.db} (table summaries).")
         return 2 if invalid else 0

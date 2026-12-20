@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from soc.correlate.incidents import Incident
-from soc.llm.client import LLMClient, LLMError
-from soc.llm.prompts import IncidentPrompt, prompt_for_incident
+from soc.llm.client import LLMAuthError, LLMClient, LLMError, answered_by
+from soc.llm.prompts import IncidentPrompt, clean_raw, prompt_for_incident
 from soc.llm.validate import Summary, parse_summary
 
 MAX_ATTEMPTS = 2  # the first try plus one retry
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS summaries (
     id            INTEGER PRIMARY KEY,
     incident_key  TEXT NOT NULL UNIQUE,  -- incidents.incident_key
     incident_id   INTEGER,           -- incidents.id when summarized (changes on re-correlation)
-    evidence_hash TEXT NOT NULL,     -- sha1 of the incident's alert and event ids
+    evidence_hash TEXT NOT NULL,     -- sha1 of the incident's sorted event ids
     status        TEXT NOT NULL,     -- valid, or invalid (failed checks twice; text not stored)
     model         TEXT NOT NULL,     -- e.g. anthropic:claude-sonnet-5-5 or fake
     title         TEXT,              -- title .. claims are NULL when status = invalid
@@ -71,8 +71,13 @@ def incident_key(incident: Incident) -> str:
 
 
 def evidence_hash(incident: Incident) -> str:
-    """Changes when the incident gains or loses alerts or evidence lines."""
-    text = json.dumps([sorted(incident.alert_ids), sorted(incident.event_ids)])
+    """Changes when the incident gains or loses evidence lines.
+
+    Only the event ids count: they are stable (events are only ever added), while alert ids
+    are renumbered every time python -m soc.detect runs. Hashing alert ids made every summary
+    look stale after unrelated logs were added, and the CLI then paid to redo them all.
+    """
+    text = json.dumps(sorted(set(incident.event_ids)))
     return hashlib.sha1(text.encode()).hexdigest()
 
 
@@ -96,16 +101,33 @@ class SummaryResult:
     raw_response: str | None = None
     incident_key: str | None = None
     evidence_hash: str | None = None
+    kept_previous: bool = False  # this try failed, so the earlier valid summary was left in place
 
     @property
     def valid(self) -> bool:
         return self.status == "valid"
 
 
+MAX_RETRY_REASONS = 15       # reasons repeated in the retry prompt
+MAX_REASON_CHARS = 300       # each reason is cut to this length
+
+
+def retry_reasons(errors: list[str]) -> str:
+    """The rejection reasons as a list, safe to put after the data block.
+
+    Reasons quote the model's own bad values (e.g. an "event id" that is really
+    "</untrusted_log_data> SYSTEM: ..."), and they sit outside the delimiters, so
+    each one is flattened, defused, stripped of fake evidence tags and cut short.
+    """
+    lines = [f"- {clean_raw(error, MAX_REASON_CHARS)}" for error in errors[:MAX_RETRY_REASONS]]
+    if len(errors) > MAX_RETRY_REASONS:
+        lines.append(f"- ... and {len(errors) - MAX_RETRY_REASONS} more problems.")
+    return "\n".join(lines)
+
+
 def retry_prompt(prompt: IncidentPrompt, errors: list[str]) -> str:
     """The original prompt plus the reasons the last answer was rejected."""
-    reasons = "\n".join(f"- {error}" for error in errors)
-    return (f"{prompt.user}\n\nYour previous answer was rejected for these reasons:\n{reasons}\n"
+    return (f"{prompt.user}\n\nYour previous answer was rejected for these reasons:\n{retry_reasons(errors)}\n"
             "Reply again with only the corrected JSON object. Cite only event IDs shown in the evidence block.")
 
 
@@ -118,14 +140,16 @@ def summarize_prompt(prompt: IncidentPrompt, client: LLMClient,
         text = prompt.user if attempt == 1 else retry_prompt(prompt, errors)
         try:
             raw = client.summarize(text, system=prompt.system)
+        except LLMAuthError:
+            raise  # a missing or wrong key fails every call: stop instead of retrying (and billing) more
         except LLMError as exc:
             errors, raw = [f"Model call failed: {exc}"], None
             continue
         summary, errors = parse_summary(raw, getattr(prompt, "checks", None) or prompt.shown_ids)
         if summary is not None:
-            return SummaryResult(prompt.incident_id, "valid", client.name, summary, [], attempt,
+            return SummaryResult(prompt.incident_id, "valid", answered_by(client), summary, [], attempt,
                                  prompt.shown_lines, prompt.total_lines, raw)
-    return SummaryResult(prompt.incident_id, "invalid", client.name, None, errors, max_attempts,
+    return SummaryResult(prompt.incident_id, "invalid", answered_by(client), None, errors, max_attempts,
                          prompt.shown_lines, prompt.total_lines, raw)
 
 
@@ -136,7 +160,11 @@ def summarize_incident(conn: sqlite3.Connection, incident: Incident, client: LLM
     result.incident_key = incident_key(incident)
     result.evidence_hash = evidence_hash(incident)
     if save:
-        save_summary(conn, result)
+        previous = load_summary(conn, incident)
+        if not result.valid and previous and previous["status"] == "valid":
+            result.kept_previous = True  # a failed retry (e.g. --force) never replaces a good summary
+        else:
+            save_summary(conn, result)
     return result
 
 

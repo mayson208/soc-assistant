@@ -36,7 +36,11 @@ FALSE_POSITIVE_KEYS = ("likely_benign_explanation", "evidence_for", "evidence_ag
 MAX_DATA_GAPS = 3
 
 _FENCE = re.compile(r"^```(?:json)?\s*\n(.*)\n```$", re.DOTALL | re.IGNORECASE)
-_INLINE_TAG = re.compile(r"\[E(\d+)\]")
+# Citations written in prose. Besides the exact "[E123]" these catch "[e123]", "[E 123]",
+# "[E10, E999]" / "[E10, 999]" (every number in the brackets) and a bare "E123".
+_BRACKET_CITE = re.compile(r"\[\s*[Ee]\s*\d+(?:\s*[,;]\s*(?:[Ee]\s*)?\d+)*\s*\]")
+_BARE_CITE = re.compile(r"(?<![\w\[\-./:])E(\d+)\b(?![\-./:]\w)")
+_DIGITS = re.compile(r"\d+")
 _IP_CANDIDATE = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![\w:]|\.\d)")
 # "user alice", "username 'bob'", "account carol"
 _USER_CANDIDATE = re.compile(r"\b(?:user(?:name)?|account)\s+([\"'`\u201c]?)([A-Za-z0-9._@-]+)\1?", re.IGNORECASE)
@@ -144,13 +148,20 @@ def check_claims(claims, allowed: set[int], errors: list[str], *, required: bool
     return claims
 
 
+def inline_citations(text: str) -> list[int]:
+    """Event ids cited in prose, in any of the forms the model might write (see _BRACKET_CITE)."""
+    ids = [int(number) for match in _BRACKET_CITE.finditer(text) for number in _DIGITS.findall(match.group())]
+    ids += [int(number) for number in _BARE_CITE.findall(_BRACKET_CITE.sub(" ", text))]
+    return ids
+
+
 def check_inline_tags(texts: list, allowed: set[int], errors: list[str], scope: str = "incident") -> None:
-    """[E123] tags written inside any text must also point at shown evidence."""
+    """Event ids cited inside any text ([E123], [e123], [E 123], [E1, E2], E123) must be shown lines."""
     for text_value in texts:
         if isinstance(text_value, str):
-            for tag in _INLINE_TAG.findall(text_value):
-                if int(tag) not in allowed:
-                    errors.append(f"The text cites [E{tag}], which is not an evidence line shown "
+            for event_id in dict.fromkeys(inline_citations(text_value)):
+                if event_id not in allowed:
+                    errors.append(f"The text cites [E{event_id}], which is not an evidence line shown "
                                   f"for this {scope}.")
 
 

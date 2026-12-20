@@ -28,6 +28,14 @@ class LLMError(RuntimeError):
     """The model could not give an answer (network, auth, refusal, empty reply...)."""
 
 
+class LLMAuthError(LLMError):
+    """The API key is missing or wrong. Retrying cannot help, so callers stop instead."""
+
+
+DEFAULT_TIMEOUT_SECONDS = 120.0  # per request; the SDK default (600 s) is far too long for one summary
+DEFAULT_MAX_RETRIES = 2          # SDK retries for connection errors, 429 and 5xx (with backoff)
+
+
 MISSING_KEY_MESSAGE = ("No Anthropic API key found. Put ANTHROPIC_API_KEY=... in .env (see .env.example), "
                        "or use --dry-run or --backend fake to try it for free.")
 
@@ -56,24 +64,30 @@ class AnthropicLLM:
     """
 
     def __init__(self, model: str | None = None, api_key: str | None = None,
-                 max_tokens: int = 4000, client=None):
+                 max_tokens: int = 4000, client=None, timeout: float = DEFAULT_TIMEOUT_SECONDS):
         self.model = model or os.getenv("SOC_LLM_MODEL") or DEFAULT_MODEL
         self.max_tokens = max_tokens
+        self.timeout = timeout
         self.name = f"anthropic:{self.model}"
+        # The model that really answered the last request. With server-side fallback it can
+        # differ from the one asked for, so summaries save this one.
+        self.last_name: str | None = None
         if client is None:
             # Without a key the SDK only fails on the first request, with a TypeError and a
             # stack trace. Check up front so the user gets one clear sentence instead.
             if not (api_key or "").strip() and not has_api_credentials():
-                raise LLMError(MISSING_KEY_MESSAGE)
+                raise LLMAuthError(MISSING_KEY_MESSAGE)
             import anthropic  # imported here so tests and --dry-run never need it
 
             # With no api_key the SDK reads ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).
-            client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+            options = dict(timeout=timeout, max_retries=DEFAULT_MAX_RETRIES)
+            client = anthropic.Anthropic(api_key=api_key, **options) if api_key else anthropic.Anthropic(**options)
         self._client = client
 
     def summarize(self, prompt: str, *, system: str | None = None) -> str:
         import anthropic
 
+        self.last_name = None
         request = dict(
             model=self.model,
             max_tokens=self.max_tokens,
@@ -88,7 +102,11 @@ class AnthropicLLM:
         try:
             response = self._client.beta.messages.create(**request)
         except anthropic.AuthenticationError as exc:
-            raise LLMError("The Anthropic API key is missing or wrong. Set ANTHROPIC_API_KEY in .env.") from exc
+            raise LLMAuthError("The Anthropic API key is missing or wrong. Set ANTHROPIC_API_KEY in .env.") from exc
+        except anthropic.PermissionDeniedError as exc:
+            raise LLMAuthError(f"The Anthropic API key may not use this model or feature: {exc.message}") from exc
+        except anthropic.APITimeoutError as exc:
+            raise LLMError(f"The Anthropic API did not answer within {self.timeout:.0f} seconds.") from exc
         except anthropic.RateLimitError as exc:
             raise LLMError("Rate limited by the Anthropic API, even after retries. Try again later.") from exc
         except anthropic.APIStatusError as exc:
@@ -98,7 +116,7 @@ class AnthropicLLM:
         except TypeError as exc:
             # The SDK raises TypeError("Could not resolve authentication method...") when no key reaches it.
             if "authentication" in str(exc).lower():
-                raise LLMError(MISSING_KEY_MESSAGE) from exc
+                raise LLMAuthError(MISSING_KEY_MESSAGE) from exc
             raise
         except anthropic.AnthropicError as exc:
             raise LLMError(f"Anthropic API error: {exc}") from exc
@@ -107,10 +125,17 @@ class AnthropicLLM:
             raise LLMError("The model declined to answer (refusal).")
         if response.stop_reason == "max_tokens":
             raise LLMError(f"The reply was cut off at max_tokens={self.max_tokens}.")
+        answered_by = getattr(response, "model", None)
+        self.last_name = f"anthropic:{answered_by}" if isinstance(answered_by, str) and answered_by else self.name
         text = "".join(block.text for block in response.content if block.type == "text")
         if not text.strip():
             raise LLMError("The model returned no text.")
         return text
+
+
+def answered_by(client) -> str:
+    """Name of the model that gave the last answer (falls back to the one asked for)."""
+    return getattr(client, "last_name", None) or client.name
 
 
 class FakeLLM:
