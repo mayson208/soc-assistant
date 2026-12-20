@@ -1,10 +1,10 @@
 """Rule-based detection: find suspicious activity in stored events. No AI."""
 
-from soc.detect.alerts import Alert, events_frame, save_alerts
+from soc.detect.alerts import Alert, events_frame, load_alerts, save_alerts
 from soc.detect.config import RULES_CONFIG
 from soc.detect.rules import RULES, run_all_rules
 
-__all__ = ["Alert", "RULES", "RULES_CONFIG", "detect", "events_frame", "run_all_rules", "save_alerts"]
+__all__ = ["Alert", "RULES", "RULES_CONFIG", "detect", "events_frame", "load_alerts", "run_all_rules", "save_alerts"]
 
 
 def detect(conn) -> list[Alert]:

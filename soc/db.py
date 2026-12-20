@@ -46,6 +46,24 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts (rule);
 CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts (src_ip);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id          INTEGER PRIMARY KEY,
+    title       TEXT NOT NULL,
+    group_key   TEXT NOT NULL,     -- what the alerts were grouped on, e.g. ip:203.0.113.5 or user:root
+    severity    TEXT NOT NULL,     -- low, medium, high or critical
+    score       INTEGER NOT NULL,  -- 1-10, see soc/correlate/config.py
+    start_time  TEXT NOT NULL,     -- ISO 8601 UTC, earliest alert window_start
+    end_time    TEXT NOT NULL,     -- ISO 8601 UTC, latest alert window_end
+    src_ips     TEXT NOT NULL,     -- JSON list
+    users       TEXT NOT NULL,     -- JSON list
+    rules       TEXT NOT NULL,     -- JSON list of rule names
+    mitre       TEXT NOT NULL,     -- JSON list of MITRE ATT&CK ids
+    alert_ids   TEXT NOT NULL,     -- JSON list of alerts.id
+    line_nos    TEXT NOT NULL,     -- JSON list of evidence line numbers
+    event_ids   TEXT NOT NULL      -- JSON list of evidence events.id (unique across files)
+);
+CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents (severity);
 """
 
 

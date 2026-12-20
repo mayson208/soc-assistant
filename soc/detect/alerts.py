@@ -28,6 +28,7 @@ class Alert:
     line_nos: list[int] = field(default_factory=list)
     event_ids: list[int] = field(default_factory=list)
     description: str = ""
+    id: int | None = None  # alerts.id once saved to the database
 
     @property
     def event_count(self) -> int:
@@ -77,11 +78,14 @@ def save_alerts(conn: sqlite3.Connection, alerts: list[Alert]) -> int:
     """Replace all stored alerts with these ones, in one transaction.
 
     Detection always re-runs over every event, so replacing (not appending)
-    is what keeps re-runs from creating duplicate alerts.
+    is what keeps re-runs from creating duplicate alerts. Old incidents are
+    deleted too, because they point at alert ids that no longer exist
+    (run ``python -m soc.correlate`` again to rebuild them).
     """
     rows = [_to_row(alert) for alert in alerts]
     placeholders = ", ".join("?" for _ in ALERT_COLUMNS)
     with conn:
+        conn.execute("DELETE FROM incidents")
         conn.execute("DELETE FROM alerts")
         conn.executemany(
             f"INSERT INTO alerts ({', '.join(ALERT_COLUMNS)}) VALUES ({placeholders})", rows
@@ -96,3 +100,20 @@ def _to_row(alert: Alert) -> tuple:
         alert.window_start, alert.window_end, alert.event_count,
         json.dumps(alert.line_nos), json.dumps(alert.event_ids), alert.description,
     )
+
+
+def load_alerts(conn: sqlite3.Connection) -> list[Alert]:
+    """Read every saved alert back from the database, oldest first."""
+    rows = conn.execute(
+        "SELECT id, rule, mitre, severity, src_ip, user, window_start, window_end, "
+        "line_nos, event_ids, description FROM alerts ORDER BY window_start, id"
+    ).fetchall()
+    alerts = []
+    for (alert_id, rule, mitre, severity, src_ip, user, start, end,
+         line_nos, event_ids, description) in rows:
+        alerts.append(Alert(
+            id=alert_id, rule=rule, mitre=mitre, severity=severity, src_ip=src_ip, user=user,
+            window_start=start, window_end=end, line_nos=json.loads(line_nos),
+            event_ids=json.loads(event_ids), description=description,
+        ))
+    return alerts
