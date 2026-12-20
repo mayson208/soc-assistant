@@ -67,15 +67,18 @@ never writes an alert, an incident or a severity.
 
 ## Quickstart
 
-Needs **Python 3.12 or newer** and about 2 GB of disk (the dependencies include CPU PyTorch, used by
-the local embedding model). Verified from a fresh clone on Windows 11.
+Needs **Python 3.12 or newer** and about 2 GB of disk (the dependencies include PyTorch, used by the
+local embedding model). Verified from a fresh clone on Windows 11. On Linux, pip pulls the CUDA build
+of PyTorch by default; `pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu`
+keeps it to the much smaller CPU build, which is all this project needs.
 
 ```bash
 git clone https://github.com/mayson208/soc-assistant
 cd soc-assistant
 
 python -m venv .venv
-.venv\Scripts\activate            # Windows (macOS/Linux: source .venv/bin/activate)
+.venv\Scripts\activate            # Windows cmd/PowerShell
+# Git Bash on Windows: source .venv/Scripts/activate   macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 
 python scripts/download_data.py   # LogHub OpenSSH 2k sample -> data/samples/ (add --full for the 655k log)
@@ -84,7 +87,9 @@ python -m soc run data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
 python -m soc.ui data/samples/OpenSSH_2k.log --year 2024 --embedder hash
 ```
 
-The pipeline command prints (exactly — the rules are deterministic):
+The rules are deterministic, so the counts are always these (the full output is longer — it lists
+every rule and the worst incidents; see [docs/DEMO.md](docs/DEMO.md#1-run-the-pipeline-20-seconds)
+for the exact stdout):
 
 ```
 Events: 2000 parsed, 2000 new rows (0 already stored)
@@ -190,7 +195,8 @@ pytest -m "not slow"   # the CI set
 python -m pyflakes soc tests scripts
 ```
 
-393 tests, about 10 seconds for the CI set on a laptop. What they cover:
+394 tests (393 in the CI set — one slow 100,000-line ingest test is excluded), about 10 seconds
+for the CI set on a laptop. What they cover:
 
 - **Ingest:** RFC 3164/5424, CSV, time zones, the Dec→Jan year rollover, extreme years, 128 KB CSV
   fields, SQL injection attempts in log text, re-loading a rotated file, a slow 100,000-line file.
@@ -447,7 +453,7 @@ Ask questions about the logs in plain English; the answer cites the exact lines.
 
 ```bash
 python -m soc.rag index data/soc.db                                   # chunk + embed every event (local, free)
-python -m soc.rag ask data/soc.db "What did 123.255.103.142 do?" --dry-run   # print the prompt; call nothing
+python -m soc.rag ask data/soc.db "What did 183.62.140.253 do?" --dry-run   # print the prompt; call nothing
 python -m soc.rag ask data/soc.db "Did anyone log in as root?"        # ask Claude (costs money)
 python -m soc.rag ask data/soc.db "..." --backend fake                # free pretend model
 python -m soc.rag ask data/soc.db "what happened?" --ip 1.2.3.4 --user root --since 2024-12-20 --type auth_fail

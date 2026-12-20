@@ -17,14 +17,21 @@ pip install -r requirements.txt
 python scripts/download_data.py
 ```
 
-`download_data.py` prints:
+`download_data.py` prints, the first time:
+
+```
+Downloading https://raw.githubusercontent.com/logpai/loghub/master/LICENSE
+Saved ...\data\samples\LOGHUB_LICENSE.txt (553 bytes)
+Downloading https://raw.githubusercontent.com/logpai/loghub/master/OpenSSH/OpenSSH_2k.log
+Saved ...\data\samples\OpenSSH_2k.log (225,216 bytes)
+```
+
+and on any later run:
 
 ```
 Already have LOGHUB_LICENSE.txt, skipping.
 Already have OpenSSH_2k.log, skipping.
 ```
-
-(on a first run it downloads both instead).
 
 ## 1. Run the pipeline (20 seconds)
 
@@ -160,7 +167,8 @@ highlights it. The screenshots in [the README](../README.md) show these three vi
 pytest -m "not slow"
 ```
 
-393 tests, about 10 seconds. They never touch the network or a real AI API.
+393 tests in the CI set, about 10 seconds (plain `pytest` runs 394: it adds a slow
+100,000-line ingest test). They never touch the network or a real AI API.
 
 ---
 
@@ -168,5 +176,7 @@ pytest -m "not slow"
 
 There is no animated GIF of the app. A GIF would have to be recorded from a real window, and this
 repository only has a *reliable, headless* way to capture the UI: `python -m soc.ui.screenshots`
-(offscreen Qt, Fake model, hash embedder), which regenerates the three PNGs in `docs/screenshots/`
-byte-for-byte. Rather than ship a flaky or hand-recorded capture, the demo uses those PNGs.
+(offscreen Qt, Fake model, hash embedder), which regenerates the three PNGs in `docs/screenshots/`.
+They are reproducible, not byte-identical across checkouts: the status bar shows the per-log database
+name, whose hash is derived from the log file's absolute path, so a different clone directory gives a
+slightly different image. Rather than ship a flaky or hand-recorded capture, the demo uses those PNGs.

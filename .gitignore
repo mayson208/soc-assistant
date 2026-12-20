@@ -1,14 +1,18 @@
-# Secrets
+# Secrets (.env.example is the tracked template)
 .env
+.env.*
+!.env.example
 
-# Raw log data (downloaded, never committed)
+# Everything written into data/ (downloaded logs, databases, vectors) stays local
+data/*
+!data/samples/
 data/samples/*
 !data/samples/.gitkeep
 
-# Databases and search index vectors (step 5)
+# Databases and search index vectors
 *.db
-*.rag.npz
-*.rag.npz.tmp
+*.npz
+*.npz.tmp
 *.sqlite
 *.sqlite3
 

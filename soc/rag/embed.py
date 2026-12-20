@@ -64,7 +64,11 @@ class SentenceTransformerEmbedder:
             self._model = SentenceTransformer(self.model_name, device="cpu")
             # Chunk texts are short; a shorter limit makes CPU embedding much faster.
             self._model.max_seq_length = self.max_seq_length
-            self._dim = self._model.get_sentence_embedding_dimension()
+            # Renamed in sentence-transformers 6; the old name warns (FutureWarning).
+            get_dim = getattr(self._model, "get_embedding_dimension", None)
+            if get_dim is None:
+                get_dim = self._model.get_sentence_embedding_dimension
+            self._dim = get_dim()
         return self._model
 
     @property

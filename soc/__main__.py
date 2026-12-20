@@ -120,7 +120,7 @@ def _summary(args, events_parsed: int, added: int, alert_rules: list[str],
             lines.append(f"  #{incident.id} [{incident.severity} {incident.score}] "
                          f"{incident.start_time} {incident.title} "
                          f"({len(incident.alert_ids)} alerts, {len(incident.evidence)} lines)")
-    lines += ["", "Next (both cost money unless you add --dry-run or --backend fake):",
+    lines += ["", "Next (the AI steps cost money without --dry-run or --backend fake):",
               f"  python -m soc.llm {args.db} --dry-run",
               f"  python -m soc.rag index {args.db} && python -m soc.rag ask {args.db} \"what happened?\""
               " --backend fake",
