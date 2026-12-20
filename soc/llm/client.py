@@ -132,20 +132,39 @@ class FakeLLM:
 
 
 def _default_fake_answer(prompt: str) -> str:
-    """A well-formed answer that cites the first [E<id>] tag in the prompt.
+    """A well-formed answer built from the prompt, citing the first [E<id>] tag in it.
 
     It has the keys of both answer shapes (incident summary and log-search answer);
-    each validator ignores the keys it does not use.
+    each validator ignores the keys it does not use. For incident prompts it copies
+    the outcome and MITRE ids from the metadata, so the answer passes every check.
     """
     import json
 
     match = re.search(r"\[E(\d+)\]", prompt)
     cited = [int(match.group(1))] if match else []
+    outcome = re.search(r'"outcome": "(success_observed|no_success_observed)"', prompt)
+    outcome = outcome.group(1) if outcome else "unclear"
+    success = re.search(r"\[E(\d+)\][^\n]* Accepted \w+ for ", prompt)
+    outcome_ids = [int(success.group(1))] if outcome == "success_observed" and success else []
+    mitre = re.search(r'"mitre_attack": \[([^\]]*)\]', prompt)
+    mitre_ids = re.findall(r'"(T[\d.]+)"', mitre.group(1)) if mitre else []
+    action = {"action": "Run with a real backend to get a real summary.", "why": "FakeLLM output.",
+              "priority": "today"}
     return json.dumps({
         "title": "Fake summary",
         "summary": "FakeLLM output for testing. No real model was called.",
+        "outcome": {"value": outcome, "event_ids": outcome_ids},
         "severity_explanation": "Not assessed (FakeLLM).",
-        "next_steps": ["Run with a real backend to get a real summary."],
+        "attack_techniques": [{"id": tid, "name": tid, "why": "FakeLLM output.", "event_ids": cited}
+                              for tid in mitre_ids],
+        "containment": [action],
+        "investigation": [action],
+        "hardening": [],
+        "false_positive_check": {key: "Not assessed (FakeLLM)." for key in
+                                 ("likely_benign_explanation", "evidence_for", "evidence_against",
+                                  "how_to_confirm")},
+        "confidence": {"level": "low", "reason": "FakeLLM output."},
+        "data_gaps": ["FakeLLM does not read the logs."],
         "claims": [{"text": "The first evidence line is part of this incident.", "event_ids": cited}],
         "answer": "FakeLLM output for testing. No real model was called.",
         "found": bool(cited),

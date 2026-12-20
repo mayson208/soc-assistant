@@ -261,7 +261,7 @@ def test_no_success_observed_is_stated_in_the_prompt(conn):
     assert "No successful login was observed" in prompt.user
     assert NO_SUCCESS_NOTE in prompt.user
     assert '"no_success_observed": true' in prompt.user
-    assert "do\n  not describe it as a compromise" in prompt.system
+    assert "Never call it\n  a breach, compromise, break-in or account takeover" in prompt.system
 
     got_in = prompt_for_incident(conn, by_key["ip:203.0.113.60"])
     assert "No successful login was observed" not in got_in.user

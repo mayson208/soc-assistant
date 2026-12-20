@@ -38,8 +38,9 @@ CREATE TABLE IF NOT EXISTS summaries (
     model         TEXT NOT NULL,     -- e.g. anthropic:claude-sonnet-5-5 or fake
     title         TEXT,              -- title .. claims are NULL when status = invalid
     summary       TEXT,
-    severity_explanation TEXT,
-    next_steps    TEXT,              -- JSON list of strings
+    outcome       TEXT,              -- success_observed, no_success_observed or unclear
+    confidence    TEXT,              -- low, medium or high
+    answer        TEXT,              -- JSON: the whole validated answer (actions, techniques, ...)
     claims        TEXT,              -- JSON list of {"text", "event_ids"}
     cited_event_ids TEXT NOT NULL,   -- JSON list of every cited events.id
     errors        TEXT NOT NULL,     -- JSON list of reasons the last answer was rejected
@@ -56,7 +57,7 @@ def ensure_summaries_table(conn: sqlite3.Connection) -> None:
     """Create the summaries table if missing (an early layout without incident_key is replaced)."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(summaries)")}
     with conn:
-        if columns and "incident_key" not in columns:
+        if columns and "answer" not in columns:  # an earlier layout: summaries are cheap to redo
             conn.execute("DROP TABLE summaries")
         conn.executescript(SUMMARIES_SCHEMA)
 
@@ -120,7 +121,7 @@ def summarize_prompt(prompt: IncidentPrompt, client: LLMClient,
         except LLMError as exc:
             errors, raw = [f"Model call failed: {exc}"], None
             continue
-        summary, errors = parse_summary(raw, prompt.shown_ids)
+        summary, errors = parse_summary(raw, getattr(prompt, "checks", None) or prompt.shown_ids)
         if summary is not None:
             return SummaryResult(prompt.incident_id, "valid", client.name, summary, [], attempt,
                                  prompt.shown_lines, prompt.total_lines, raw)
@@ -150,22 +151,23 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
     with conn:
         conn.execute(
             """INSERT INTO summaries (incident_key, incident_id, evidence_hash, status, model, title, summary,
-                   severity_explanation, next_steps, claims, cited_event_ids, errors, attempts,
+                   outcome, confidence, answer, claims, cited_event_ids, errors, attempts,
                    shown_lines, total_lines, raw_response, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (incident_key) DO UPDATE SET
                    incident_id = excluded.incident_id, evidence_hash = excluded.evidence_hash,
                    status = excluded.status, model = excluded.model, title = excluded.title,
-                   summary = excluded.summary, severity_explanation = excluded.severity_explanation,
-                   next_steps = excluded.next_steps, claims = excluded.claims,
+                   summary = excluded.summary, outcome = excluded.outcome, confidence = excluded.confidence,
+                   answer = excluded.answer, claims = excluded.claims,
                    cited_event_ids = excluded.cited_event_ids, errors = excluded.errors,
                    attempts = excluded.attempts, shown_lines = excluded.shown_lines,
                    total_lines = excluded.total_lines, raw_response = excluded.raw_response,
                    created_at = excluded.created_at""",
             (
                 result.incident_key, result.incident_id, result.evidence_hash, result.status, result.model,
-                s.title if s else None, s.summary if s else None, s.severity_explanation if s else None,
-                json.dumps(s.next_steps) if s else None, json.dumps(s.claims) if s else None,
+                s.title if s else None, s.summary if s else None,
+                s.outcome["value"] if s else None, s.confidence["level"] if s else None,
+                json.dumps(s.to_dict()) if s else None, json.dumps(s.claims) if s else None,
                 json.dumps(s.cited_event_ids if s else []), json.dumps(result.errors),
                 result.attempts, result.shown_lines, result.total_lines, result.raw_response,
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -184,7 +186,7 @@ def load_summary(conn: sqlite3.Connection, incident: Incident) -> dict | None:
     if row is None:
         return None
     values = dict(zip([column[0] for column in cursor.description], tuple(row)))
-    for name in ("next_steps", "claims", "cited_event_ids", "errors"):
+    for name in ("answer", "claims", "cited_event_ids", "errors"):
         if values[name] is not None:
             values[name] = json.loads(values[name])
     values["stale"] = values["evidence_hash"] != evidence_hash(incident)

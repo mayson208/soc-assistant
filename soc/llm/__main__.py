@@ -110,8 +110,9 @@ def _print_prompts(conn, incidents) -> int:
             print(prompt.system)
             first = False
         print(f"\n===== INCIDENT #{incident.id} [{incident.severity} {incident.score}] "
-              f"{prompt.shown_lines} of {prompt.total_lines} lines shown, "
-              f"{prompt.omitted_lines} omitted, ~{len(prompt.system) + len(prompt.user)} characters =====")
+              f"{prompt.shown_lines - prompt.context_lines} of {prompt.total_lines} evidence lines shown "
+              f"+ {prompt.context_lines} context, {prompt.omitted_lines} omitted, "
+              f"~{len(prompt.system) + len(prompt.user)} characters =====")
         print(prompt.user)
     return 0
 
