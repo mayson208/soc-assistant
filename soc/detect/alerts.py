@@ -9,10 +9,10 @@ from typing import NamedTuple
 
 import pandas as pd
 
-EVENT_COLUMNS = "id, timestamp, src_ip, user, event_type, line_no, source_file, repeat_count"
+EVENT_COLUMNS = "id, timestamp, src_ip, user, event_type, line_no, source_file, repeat_count, pid"
 
 ALERT_COLUMNS = ("rule", "mitre", "severity", "src_ip", "user", "window_start", "window_end",
-                 "event_count", "attempt_count", "evidence", "description")
+                 "event_count", "attempt_count", "evidence", "description", "n_fail", "first_seen_user_ip")
 
 SEVERITIES = ("low", "medium", "high", "critical")
 
@@ -40,6 +40,9 @@ class Alert:
     attempt_count: int = 0  # events the evidence lines stand for (adds up repeat_count)
     description: str = ""
     id: int | None = None  # alerts.id once saved to the database
+    # Rule 3 only (None for other rules):
+    n_fail: int | None = None                 # failed logins before the success (repeat_count added up)
+    first_seen_user_ip: bool | None = None    # True if this user never logged in from this IP before
 
     @property
     def event_count(self) -> int:
@@ -72,13 +75,15 @@ def events_frame(conn: sqlite3.Connection) -> pd.DataFrame:
 def add_time_column(df: pd.DataFrame) -> pd.DataFrame:
     """Add the ``t`` column (seconds since 1970, UTC) from ``timestamp``.
 
-    Also adds ``repeat_count`` = 1 if the frame has no such column.
+    Also adds ``repeat_count`` = 1 and ``pid`` = None if the frame has no such columns.
     """
     df = df.copy()
     when = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
     df["t"] = (when - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
     if "repeat_count" not in df.columns:
         df["repeat_count"] = 1
+    if "pid" not in df.columns:
+        df["pid"] = None
     return df
 
 
@@ -108,13 +113,12 @@ def save_alerts(conn: sqlite3.Connection, alerts: list[Alert]) -> int:
 
     Detection always re-runs over every event, so replacing (not appending)
     is what keeps re-runs from creating duplicate alerts. Old incidents are
-    deleted too (with their AI summaries), because they point at alert ids that no longer exist
+    deleted too, because they point at alert ids that no longer exist
     (run ``python -m soc.correlate`` again to rebuild them).
     """
     rows = [_to_row(alert) for alert in alerts]
     placeholders = ", ".join("?" for _ in ALERT_COLUMNS)
     with conn:
-        conn.execute("DELETE FROM summaries")
         conn.execute("DELETE FROM incidents")
         conn.execute("DELETE FROM alerts")
         conn.executemany(
@@ -139,7 +143,8 @@ def _to_row(alert: Alert) -> tuple:
     return (
         alert.rule, alert.mitre, alert.severity, alert.src_ip, alert.user,
         alert.window_start, alert.window_end, alert.event_count, alert.attempt_count,
-        evidence_to_json(alert.evidence), alert.description,
+        evidence_to_json(alert.evidence), alert.description, alert.n_fail,
+        None if alert.first_seen_user_ip is None else int(alert.first_seen_user_ip),
     )
 
 
@@ -147,14 +152,16 @@ def load_alerts(conn: sqlite3.Connection) -> list[Alert]:
     """Read every saved alert back from the database, oldest first."""
     rows = conn.execute(
         "SELECT id, rule, mitre, severity, src_ip, user, window_start, window_end, "
-        "attempt_count, evidence, description FROM alerts ORDER BY window_start, id"
+        "attempt_count, evidence, description, n_fail, first_seen_user_ip "
+        "FROM alerts ORDER BY window_start, id"
     ).fetchall()
     alerts = []
     for (alert_id, rule, mitre, severity, src_ip, user, start, end,
-         attempts, evidence, description) in rows:
+         attempts, evidence, description, n_fail, first_seen) in rows:
         alerts.append(Alert(
             id=alert_id, rule=rule, mitre=mitre, severity=severity, src_ip=src_ip, user=user,
             window_start=start, window_end=end, evidence=evidence_from_json(evidence),
-            attempt_count=attempts, description=description,
+            attempt_count=attempts, description=description, n_fail=n_fail,
+            first_seen_user_ip=None if first_seen is None else bool(first_seen),
         ))
     return alerts

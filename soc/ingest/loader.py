@@ -12,7 +12,7 @@ from soc.ingest.events import EVENT_TYPES, Event
 log = logging.getLogger(__name__)
 
 COLUMNS = ("timestamp", "host", "src_ip", "dst_ip", "user", "event_type", "raw", "line_no", "source_file",
-           "repeat_count", "raw_hash")
+           "repeat_count", "pid", "raw_hash")
 
 # Parameterized: values are passed separately, never pasted into the SQL text.
 # ON CONFLICT ... DO NOTHING skips rows whose (source_file, line_no, raw_hash)

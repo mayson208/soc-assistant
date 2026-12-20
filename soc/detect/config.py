@@ -26,12 +26,12 @@ RULES_CONFIG: dict[str, dict] = {
         "threshold": 5, "window_minutes": 10, "mitre": "T1110.003", "severity": "medium",
     },
     # 3. A login succeeds from an IP that
-    #    (a) had 5+ failures in the 10 min before it, or
-    #    (b) fired rule 1, 2 or 4 in the 24 h before it.
+    #    (a) had 5+ failures in the 10 min before it (high), or
+    #    (b) fired rule 1, 2 or 4 in the 24 h before it (critical: a known attacker got in).
     "success_after_failures": {
         "threshold": 5, "window_minutes": 10, "mitre": "T1110, T1078", "severity": "high",
         "prior_alert_rules": ["ssh_brute_force", "password_spraying", "invalid_user_enumeration"],
-        "prior_alert_hours": 24,
+        "prior_alert_hours": 24, "prior_alert_severity": "critical",
     },
     # 4. One IP tries 5+ different non-existent user names in 10 min.
     "invalid_user_enumeration": {
@@ -41,9 +41,11 @@ RULES_CONFIG: dict[str, dict] = {
     "root_login_success": {
         "mitre": "T1078.003", "severity": "critical",
     },
-    # 5b. One IP fails 5+ root logins in 10 min.
+    # 5b. One IP fails 5+ root logins in 10 min, over 2+ different SSH connections (sshd PIDs).
+    #     One connection alone is just one client using up its tries. Context only (see correlate).
     "root_login_attempt": {
         "threshold": 5, "window_minutes": 10, "mitre": "T1110.001", "severity": "low",
+        "min_distinct_pids": 2,
     },
     # 6. 5+ different IPs fail against one user in 30 min.
     "distributed_attack_on_user": {

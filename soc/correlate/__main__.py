@@ -47,7 +47,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(incidents)} incidents from {alert_count} alerts saved to {args.db}")
     for severity in SEVERITY_ORDER:
         print(f"  {severity:<9} {counts.get(severity, 0)}")
-    worst = sorted(incidents, key=lambda inc: (-inc.score, inc.start_time))
+    print(f"  background noise (only failed root logins): {sum(inc.noise for inc in incidents)}")
+    print(f"  got the volume bump: {sum(inc.volume_bump for inc in incidents)}")
+    worst = sorted((inc for inc in incidents if not inc.noise), key=lambda inc: (-inc.score, inc.start_time))
     for incident in worst[: args.show]:
         print(f"- #{incident.id} [{incident.severity} {incident.score}] {incident.start_time} "
               f"{incident.title} ({_plural(len(incident.alert_ids), 'alert')}, "

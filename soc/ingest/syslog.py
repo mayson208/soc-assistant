@@ -112,6 +112,12 @@ def parse_syslog(path: str | Path, year: int, default_tz: str = "UTC") -> list[E
     return events
 
 
+def extract_pid(line: str) -> int | None:
+    """The process id from "... sshd[24227]: ...", or None."""
+    match = SESSION_RE.search(line)
+    return int(match["pid"]) if match else None
+
+
 def fill_ips_from_sessions(events: list[Event], max_minutes: float = SESSION_MAX_MINUTES) -> int:
     """Give IP-less lines the IP of an earlier line from the same sshd process.
 
@@ -188,6 +194,7 @@ def _parse_entry(raw: str, line_no: int, source: str, years: _YearTracker, tz: t
         event_type=classify_message(msg),
         raw=raw,
         repeat_count=extract_repeat_count(msg),
+        pid=extract_pid(first_line),
         line_no=line_no,
         source_file=source,
         host=host,

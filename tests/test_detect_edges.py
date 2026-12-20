@@ -93,8 +93,10 @@ def test_rule_3b_fires_on_success_within_24h_of_a_brute_force_alert():
     rows = fails(10) + [(20 * 3600, "auth_success", IP, "admin")]
     alerts = [a for a in run_all_rules(events(*rows)) if a.rule == "success_after_failures"]
     (alert,) = alerts
-    assert alert.severity == "high"
+    assert alert.severity == "critical"  # 3b: a known attacker got in
     assert alert.line_nos == [11]
+    assert alert.n_fail == 10            # the IP's failures in the 24 h before the success
+    assert alert.first_seen_user_ip is True
     assert "fired rule 1 (ssh_brute_force)" in alert.description
 
 

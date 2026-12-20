@@ -7,7 +7,7 @@ import pytest
 
 from soc.correlate import CORRELATE_CONFIG, build_incidents, correlate, load_incidents, severity_score
 from soc.correlate.__main__ import main as correlate_main
-from soc.correlate.incidents import group_alerts, group_key
+from soc.correlate.incidents import EventInfo, group_alerts, group_key
 from soc.db import connect
 from soc.detect import Alert, Evidence, detect
 from soc.ingest import load_events, parse_syslog
@@ -129,7 +129,7 @@ def test_rule_6_groups_by_user_and_does_not_chain_into_ip_incidents():
 def test_rule_6_incident_lists_every_ip_from_the_evidence():
     distributed = alert("distributed_attack_on_user", 0, 20, ip=None, user="admin",
                         evidence=lines(1, 2, 3))
-    lookup = {1: ("203.0.113.1", "admin"), 2: ("203.0.113.2", "admin"), 3: ("203.0.113.3", "admin")}
+    lookup = {n: EventInfo(f"203.0.113.{n}", "admin", "auth_fail") for n in (1, 2, 3)}
     (incident,) = build_incidents([distributed], lookup)
     assert incident.src_ips == ["203.0.113.1", "203.0.113.2", "203.0.113.3"]
     assert incident.users == ["admin"]
@@ -148,33 +148,63 @@ def test_no_alerts_gives_no_incidents():
 
 # ---------- severity score ----------
 
+def score(alerts, attempts: int = 0, users: int = 0) -> tuple[int, str]:
+    """(score, label) without the volume flag."""
+    return severity_score(alerts, attempts=attempts, distinct_users=users)[:2]
+
+
 @pytest.mark.parametrize("rules, expected", [
     (["preauth_disconnect_flood"], (2, "low")),
+    (["root_login_attempt"], (2, "low")),
     (["ssh_brute_force"], (4, "medium")),
-    (["ssh_brute_force", "preauth_disconnect_flood"], (5, "medium")),
+    # Context rules (5b, 7) add nothing to the bonus.
+    (["ssh_brute_force", "preauth_disconnect_flood"], (4, "medium")),
+    (["ssh_brute_force", "root_login_attempt", "preauth_disconnect_flood"], (4, "medium")),
+    (["ssh_brute_force", "password_spraying"], (5, "medium")),
     (["ssh_brute_force", "password_spraying", "invalid_user_enumeration"], (6, "medium")),
-    (["ssh_brute_force", "password_spraying", "invalid_user_enumeration", "root_login_attempt"],
-     (7, "high")),
-    # The bonus is capped at +3: five medium/low rules still score 7.
     (["ssh_brute_force", "password_spraying", "invalid_user_enumeration", "root_login_attempt",
-      "preauth_disconnect_flood"], (7, "high")),
+      "preauth_disconnect_flood"], (6, "medium")),
+    # The bonus is capped at +2: 4 independent rules still get +2.
+    (["ssh_brute_force", "password_spraying", "invalid_user_enumeration", "distributed_attack_on_user"],
+     (6, "medium")),
+    (["success_after_failures"], (8, "high")),  # rule 3a
+    (["success_after_failures", "ssh_brute_force"], (9, "high")),
 ])
 def test_severity_score(rules, expected):
-    assert severity_score([alert(rule, 0, 5) for rule in rules]) == expected
+    assert score([alert(rule, 0, 5) for rule in rules]) == expected
 
 
 def test_same_rule_twice_gets_no_bonus():
-    assert severity_score([alert("ssh_brute_force", 0, 5), alert("ssh_brute_force", 10, 15)]) == (4, "medium")
+    assert score([alert("ssh_brute_force", 0, 5), alert("ssh_brute_force", 10, 15)]) == (4, "medium")
 
 
-def test_success_after_failures_is_critical():
-    alerts = [alert("ssh_brute_force", 0, 5), alert("success_after_failures", 0, 6)]
-    assert severity_score(alerts) == (10, "critical")
+@pytest.mark.parametrize("attempts, users, bumped", [
+    (999, 49, False), (1000, 0, True), (0, 50, True),
+])
+def test_volume_bump_at_1000_attempts_or_50_users(attempts, users, bumped):
+    result = severity_score([alert("ssh_brute_force", 0, 5)], attempts=attempts, distinct_users=users)
+    assert result == ((5, "medium", True) if bumped else (4, "medium", False))
 
 
-def test_successful_root_login_is_critical_but_failed_root_logins_are_not():
-    assert severity_score([root_success(0)]) == (10, "critical")
-    assert severity_score([alert("root_login_attempt", 0, 5, user="root")]) == (2, "low")
+def test_brute_force_alone_never_reaches_high():
+    assert score([alert("ssh_brute_force", 0, 5)], attempts=50_000, users=500) == (5, "medium")
+    three = [alert(r, 0, 5) for r in ("ssh_brute_force", "password_spraying", "invalid_user_enumeration")]
+    assert score(three, attempts=1000) == (7, "high")
+
+
+def test_only_critical_alerts_make_an_incident_critical():
+    rule_3b = alert("success_after_failures", 0, 6, severity="critical")
+    assert score([alert("ssh_brute_force", 0, 5), rule_3b]) == (10, "critical")
+    assert score([root_success(0)]) == (10, "critical")
+    assert score([alert("success_after_failures", 0, 6)]) == (8, "high")  # rule 3a
+
+
+def test_unknown_severity_is_a_clear_error():
+    with pytest.raises(ValueError, match="Unknown severity 'urgent'"):
+        severity_score([alert("ssh_brute_force", 0, 5, severity="urgent")])
+
+
+def test_successful_root_login_title():
     (incident,) = build_incidents([root_success(0)])
     assert incident.title == "Successful root login from 203.0.113.1"
 

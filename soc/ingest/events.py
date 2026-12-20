@@ -17,6 +17,7 @@ EVENT_TYPES = (
     "auth_success",
     "invalid_user",
     "preauth_disconnect",
+    "max_auth_exceeded",
     "other",
     "unparsed",
 )
@@ -41,6 +42,8 @@ class Event:
     host: str | None = None
     # How many times sshd says this line happened ("message repeated 5 times: [...]").
     repeat_count: int = 1
+    # sshd process id from "sshd[24227]:", or None. One SSH connection = one process.
+    pid: int | None = None
 
     def to_dict(self) -> dict:
         """Return the event as a plain dict (handy for SQL and tests)."""

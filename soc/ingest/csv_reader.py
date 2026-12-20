@@ -40,6 +40,7 @@ COLUMN_ALIASES = {
     "raw": "raw",
     "message": "message", "msg": "message",
     "repeat_count": "repeat_count", "count": "repeat_count",
+    "pid": "pid",
 }
 
 
@@ -170,6 +171,7 @@ def _row_to_event(row: list[str], columns: list[str | None], text: str,
         source_file=source,
         host=values.get("host"),
         repeat_count=_repeat_count(values.get("repeat_count"), message),
+        pid=int(values["pid"]) if (values.get("pid") or "").isdigit() else None,
     )
 
 

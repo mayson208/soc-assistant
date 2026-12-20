@@ -43,7 +43,8 @@ def merge_intervals(intervals: list[Interval], max_span_minutes: float | None = 
 
 def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
                   distinct: str | None = None, weight: str | None = None,
-                  max_span_minutes: float | None = None) -> list[pd.DataFrame]:
+                  max_span_minutes: float | None = None,
+                  also_distinct: tuple[str, int] | None = None) -> list[pd.DataFrame]:
     """Find bursts in one group of events (for example, one IP's failed logins).
 
     A window fires when, within ``minutes``, there are at least ``threshold``
@@ -52,6 +53,8 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
       weight   - count each row as this column's value (e.g. repeat_count)
       max_span_minutes - one alert never covers more than this; after that a
                          new alert starts with the rows that come next
+      also_distinct - (column, n): the window must ALSO hold n different known
+                      values of this column (empty values are not counted)
 
     Overlapping windows are merged. Returns one DataFrame of evidence rows per
     merged window.
@@ -60,11 +63,14 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
     times = group["t"].tolist()
     values = group[distinct].tolist() if distinct else None
     weights = [int(w) for w in group[weight]] if weight else [1] * len(times)
+    extra_column, extra_min = also_distinct or (None, 0)
+    extras = [None if pd.isna(v) else v for v in group[extra_column]] if extra_column else None
     limit = minutes * 60
     cap = None if max_span_minutes is None else max_span_minutes * 60
 
     windows: list[tuple[int, int]] = []  # merged (first_row, last_row) positions
     seen: Counter = Counter()  # value -> how many times it is in the current window
+    seen_extra: Counter = Counter()  # the same for also_distinct
     total = 0                  # sum of weights in the current window
     lo = 0
 
@@ -73,6 +79,8 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
         total += weights[i]
         if values is not None:
             seen[values[i]] += 1
+        if extras is not None and extras[i] is not None:
+            seen_extra[extras[i]] += 1
 
     def drop(i: int) -> None:
         nonlocal total
@@ -81,6 +89,14 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
             seen[values[i]] -= 1
             if seen[values[i]] == 0:
                 del seen[values[i]]
+        if extras is not None and extras[i] is not None:
+            seen_extra[extras[i]] -= 1
+            if seen_extra[extras[i]] == 0:
+                del seen_extra[extras[i]]
+
+    def big_enough() -> bool:
+        size = len(seen) if values is not None else total
+        return size >= threshold and len(seen_extra) >= extra_min
 
     for hi in range(len(times)):
         add(hi)
@@ -88,8 +104,7 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
         while times[hi] - times[lo] > limit:
             drop(lo)
             lo += 1
-        size = len(seen) if values is not None else total
-        if size < threshold:
+        if not big_enough():
             continue
         # Overlaps the previous window in time? Then extend it instead of starting a new one,
         # unless that would make the alert longer than the cap.
@@ -102,8 +117,7 @@ def burst_windows(group: pd.DataFrame, minutes: float, threshold: int,
             while lo <= last:
                 drop(lo)
                 lo += 1
-            size = len(seen) if values is not None else total
-            if size < threshold:
+            if not big_enough():
                 continue
         windows.append((lo, hi))
 

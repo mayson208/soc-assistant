@@ -42,6 +42,8 @@ def classify_message(message: str) -> str:
     auth_success       - "Accepted password" / "Accepted publickey"
     auth_fail          - "Failed password"
     invalid_user       - "Invalid user"
+    max_auth_exceeded  - "Disconnecting: Too many authentication failures" (the client used up
+                         its tries; evidence of brute force, but never counted as extra failures)
     preauth_disconnect - a "[preauth]" line about a disconnect, a closed connection or
                          "Read from socket failed: Connection reset by peer"
     other              - anything else
@@ -50,6 +52,8 @@ def classify_message(message: str) -> str:
         return "auth_success"
     if "Failed password" in message:
         return "auth_fail"
+    if "Too many authentication failures" in message:
+        return "max_auth_exceeded"
     if "Invalid user" in message:
         return "invalid_user"
     if "[preauth]" in message:

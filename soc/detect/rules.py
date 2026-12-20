@@ -65,9 +65,13 @@ def _burst_rule(df: pd.DataFrame, rule: str, cfg: dict, event_type: str, key: st
 
     alerts = []
     for key_value, group in events.groupby(key):
+        # Rule 5b also needs 2+ different sshd PIDs. Skipped if no row knows its PID (e.g. CSV input).
+        also = None
+        if cfg.get("min_distinct_pids") and group["pid"].notna().any():
+            also = ("pid", cfg["min_distinct_pids"])
         for rows in burst_windows(group, cfg["window_minutes"], cfg["threshold"], distinct,
                                   weight=None if distinct else "repeat_count",
-                                  max_span_minutes=_cap(cfg)):
+                                  max_span_minutes=_cap(cfg), also_distinct=also):
             alerts.append(make_alert(
                 rule, cfg["mitre"], cfg["severity"], rows,
                 src_ip=key_value if key == "src_ip" else _only_value(rows, "src_ip"),
@@ -109,8 +113,24 @@ def success_after_failures(df: pd.DataFrame, cfg: dict,
     fails = df[(df["event_type"] == "auth_fail") & df["src_ip"].notna()].sort_values(ORDER)
     successes = df[(df["event_type"] == "auth_success") & df["src_ip"].notna()]
     alerts, covered = _recent_failures_branch(df, fails, successes, cfg)
-    alerts += _prior_alerts_branch(df, successes.drop(index=list(set(covered))), cfg, prior_alerts or [])
+    alerts += _prior_alerts_branch(df, fails, successes.drop(index=list(set(covered))), cfg,
+                                   prior_alerts or [])
+    for alert in alerts:
+        alert.first_seen_user_ip = _first_seen_user_ip(successes, alert)
     return alerts
+
+
+def _first_seen_user_ip(successes: pd.DataFrame, alert: Alert) -> bool:
+    """True if the alert's user had never logged in from the alert's IP before this alert.
+
+    "Before" means an earlier time, or the same second but an earlier line of the same file.
+    """
+    first = successes[successes["id"].isin(alert.event_ids)].sort_values(ORDER).iloc[0]
+    same_pair = successes[(successes["src_ip"] == first["src_ip"]) & (successes["user"] == first["user"])]
+    earlier = (same_pair["t"] < first["t"]) | (
+        (same_pair["t"] == first["t"]) & (same_pair["source_file"] == first["source_file"])
+        & (same_pair["line_no"] < first["line_no"]))
+    return not earlier.any()
 
 
 def _recent_failures_branch(df: pd.DataFrame, fails: pd.DataFrame, successes: pd.DataFrame,
@@ -141,20 +161,26 @@ def _recent_failures_branch(df: pd.DataFrame, fails: pd.DataFrame, successes: pd
             rows = df.loc[labels]
             winners = rows[rows["event_type"] == "auth_success"]
             covered.extend(winners.index)
-            n_fails = _attempts(rows) - _attempts(winners)
+            n_fails = _attempts(rows[rows["event_type"] == "auth_fail"])
             user = _only_value(winners, "user")
-            alerts.append(make_alert(
+            alert = make_alert(
                 "success_after_failures", cfg["mitre"], cfg["severity"], rows,
                 src_ip=ip, user=user,
                 description=(f"Login succeeded for {user or 'a user'} from {ip} after {n_fails} "
                              f"failed logins in the previous {cfg['window_minutes']} min"),
-            ))
+            )
+            alert.n_fail = n_fails
+            alerts.append(alert)
     return alerts, covered
 
 
-def _prior_alerts_branch(df: pd.DataFrame, successes: pd.DataFrame, cfg: dict,
+def _prior_alerts_branch(df: pd.DataFrame, fails: pd.DataFrame, successes: pd.DataFrame, cfg: dict,
                          prior_alerts: list[Alert]) -> list[Alert]:
-    """Rule 3b: a success from an IP that fired rule 1, 2 or 4 in the previous 24 h."""
+    """Rule 3b: a success from an IP that fired rule 1, 2 or 4 in the previous 24 h.
+
+    Severity is ``prior_alert_severity`` (critical): a known attacker logged in.
+    n_fail counts the IP's failed logins in the 24 h before the first success.
+    """
     lookback = cfg["prior_alert_hours"] * 3600
     # IP -> [(alert start, alert end, rule)]
     flagged: dict[str, list[tuple[float, float, str]]] = {}
@@ -177,12 +203,17 @@ def _prior_alerts_branch(df: pd.DataFrame, successes: pd.DataFrame, cfg: dict,
             names = ", ".join(f"rule {RULE_NUMBERS.get(r, '?')} ({r})"
                               for r in sorted(fired, key=lambda r: RULE_NUMBERS.get(r, r)))
             user = _only_value(rows, "user")
-            alerts.append(make_alert(
-                "success_after_failures", cfg["mitre"], cfg["severity"], rows,
+            alert = make_alert(
+                "success_after_failures", cfg["mitre"], cfg["prior_alert_severity"], rows,
                 src_ip=ip, user=user,
                 description=(f"Login succeeded for {user or 'a user'} from {ip}, which fired {names} "
                              f"in the previous {cfg['prior_alert_hours']} h"),
-            ))
+            )
+            first_t = rows["t"].min()
+            ip_fails = fails[(fails["src_ip"] == ip) & (fails["t"] >= first_t - lookback)
+                             & (fails["t"] <= first_t)]
+            alert.n_fail = _attempts(ip_fails)
+            alerts.append(alert)
     return alerts
 
 

@@ -99,13 +99,25 @@ def test_old_events_table_gets_repeat_count_filled_from_raw(tmp_path):
                 ("auth_fail", REPEATED, 1, "old.log", "x"))
     old.execute("INSERT INTO events (event_type, raw, line_no, source_file, raw_hash) VALUES (?, ?, ?, ?, ?)",
                 ("other", "plain line", 2, "old.log", "y"))
+    old.execute("INSERT INTO events (event_type, raw, line_no, source_file, raw_hash) VALUES (?, ?, ?, ?, ?)",
+                ("preauth_disconnect", "Dec 10 07:13:56 LabSZ sshd[24227]: Disconnecting: Too many "
+                 "authentication failures for root [preauth]", 3, "old.log", "z"))
     old.commit()
     old.close()
 
     conn = connect(path)
-    assert [r[0] for r in conn.execute("SELECT repeat_count FROM events ORDER BY line_no")] == [5, 1]
+    rows = conn.execute("SELECT repeat_count, pid, event_type FROM events ORDER BY line_no").fetchall()
+    assert [tuple(r) for r in rows] == [(5, 24227, "auth_fail"), (1, None, "other"),
+                                        (1, 24227, "max_auth_exceeded")]
     # The old alerts layout is replaced (alerts are rebuilt by detection anyway).
     columns = {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}
     assert "evidence" in columns and "line_nos" not in columns
     assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
     conn.close()
+
+
+def test_pid_is_read_from_the_sshd_tag(write_file):
+    text = REPEATED + "\n" + "<38>1 2024-12-10T06:55:46Z LabSZ sshd 24200 - - Failed password for a from 1.2.3.4 port 1 ssh2\n"
+    repeated, rfc5424 = parse_syslog(write_file(text), year=2024)
+    assert repeated.pid == 24227
+    assert rfc5424.pid is None  # RFC 5424 keeps the PID in its own field; not used yet

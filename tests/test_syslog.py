@@ -38,7 +38,7 @@ def test_rfc3164_fields_from_fixture():
     ("Invalid user webmaster from 203.0.113.1", "invalid_user"),
     ("Received disconnect from 203.0.113.1: 11: Bye Bye [preauth]", "preauth_disconnect"),
     ("Connection closed by 203.0.113.1 [preauth]", "preauth_disconnect"),
-    ("Disconnecting: Too many authentication failures for root [preauth]", "preauth_disconnect"),
+    ("Disconnecting: Too many authentication failures for root [preauth]", "max_auth_exceeded"),
     ("input_userauth_request: invalid user bob [preauth]", "other"),  # [preauth] but no disconnect
     ("fatal: Write failed: Connection reset by peer [preauth]", "other"),
     ("pam_unix(sshd:auth): check pass; user unknown", "other"),

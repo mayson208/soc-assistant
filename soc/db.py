@@ -20,11 +20,13 @@ CREATE TABLE IF NOT EXISTS events (
     src_ip      TEXT,
     dst_ip      TEXT,
     user        TEXT,
-    event_type  TEXT NOT NULL,     -- auth_fail, auth_success, invalid_user, preauth_disconnect, other, unparsed
+    event_type  TEXT NOT NULL,     -- auth_fail, auth_success, invalid_user, preauth_disconnect,
+                                   -- max_auth_exceeded, other, unparsed
     raw         TEXT NOT NULL,     -- the original log text, unchanged
     line_no     INTEGER NOT NULL,  -- physical line where the entry starts (1-based)
     source_file TEXT NOT NULL,     -- file name, or path relative to the data folder
     repeat_count INTEGER NOT NULL DEFAULT 1,  -- N for "message repeated N times", else 1
+    pid         INTEGER,           -- sshd process id from "sshd[24227]:", or NULL
     raw_hash    TEXT NOT NULL,     -- short SHA-256 of raw
     -- Loading the same file twice adds no duplicates. raw_hash is part of the key
     -- so a rotated/rewritten file with the same name still gets its new lines stored.
@@ -46,13 +48,16 @@ CREATE TABLE IF NOT EXISTS alerts (
     event_count  INTEGER NOT NULL,  -- evidence log lines
     attempt_count INTEGER NOT NULL, -- events those lines stand for (adds up repeat_count)
     evidence     TEXT NOT NULL,     -- JSON list of {"event_id", "source_file", "line_no"}
-    description  TEXT NOT NULL
+    description  TEXT NOT NULL,
+    n_fail       INTEGER,           -- rule 3 only: failed logins before the success (NULL for other rules)
+    first_seen_user_ip INTEGER      -- rule 3 only: 1 if this user never logged in from this IP before, else 0
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts (rule);
 CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts (src_ip);
 
 CREATE TABLE IF NOT EXISTS incidents (
-    id          INTEGER PRIMARY KEY,
+    id          INTEGER PRIMARY KEY,   -- changes every time correlation runs
+    incident_key TEXT UNIQUE NOT NULL, -- stable: sha1 hex of group_key + start_time
     title       TEXT NOT NULL,
     group_key   TEXT NOT NULL,     -- what the alerts were grouped on, e.g. ip:203.0.113.5 or user:root
     severity    TEXT NOT NULL,     -- low, medium, high or critical
@@ -64,28 +69,13 @@ CREATE TABLE IF NOT EXISTS incidents (
     rules       TEXT NOT NULL,     -- JSON list of rule names
     mitre       TEXT NOT NULL,     -- JSON list of MITRE ATT&CK ids
     alert_ids   TEXT NOT NULL,     -- JSON list of alerts.id
-    evidence    TEXT NOT NULL      -- JSON list of {"event_id", "source_file", "line_no"}
+    evidence    TEXT NOT NULL,     -- JSON list of {"event_id", "source_file", "line_no"}
+    attempt_count INTEGER NOT NULL DEFAULT 0,  -- failed logins + invalid users in the evidence
+    volume_bump INTEGER NOT NULL DEFAULT 0,    -- 1 if the score got the +1 volume bump
+    noise       INTEGER NOT NULL DEFAULT 0,    -- 1 = background noise (only failed root logins)
+    related_incidents TEXT NOT NULL DEFAULT '[]'  -- JSON list of incident_key (user incidents -> IP incidents)
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents (severity);
-
-CREATE TABLE IF NOT EXISTS summaries (
-    id          INTEGER PRIMARY KEY,
-    incident_id INTEGER NOT NULL UNIQUE,  -- incidents.id (summaries are deleted when incidents are rebuilt)
-    status      TEXT NOT NULL,     -- valid, or invalid (failed checks twice; text not stored)
-    model       TEXT NOT NULL,     -- e.g. anthropic:claude-sonnet-5-5 or fake
-    title       TEXT,              -- the fields below are NULL when status = invalid
-    summary     TEXT,
-    severity_explanation TEXT,
-    next_steps  TEXT,              -- JSON list of strings
-    claims      TEXT,              -- JSON list of {"text", "event_ids"}
-    cited_event_ids TEXT NOT NULL, -- JSON list of every cited events.id
-    errors      TEXT NOT NULL,     -- JSON list of reasons the last answer was rejected
-    attempts    INTEGER NOT NULL,  -- model calls made (1 or 2)
-    shown_lines INTEGER NOT NULL,  -- evidence lines put in the prompt
-    total_lines INTEGER NOT NULL,  -- evidence lines in the incident
-    raw_response TEXT,             -- the last reply as received, for debugging
-    created_at  TEXT NOT NULL      -- ISO 8601 UTC
-);
 """
 
 
@@ -106,8 +96,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     """
     # alerts and incidents are rebuilt by soc.detect / soc.correlate, so an
     # old layout is simply dropped and created again.
-    for table in ("alerts", "incidents"):
-        if _columns(conn, table) and "evidence" not in _columns(conn, table):
+    for table, newest_column in (("alerts", "first_seen_user_ip"), ("incidents", "related_incidents")):
+        if _columns(conn, table) and newest_column not in _columns(conn, table):
             conn.execute(f"DROP TABLE {table}")  # table name is a constant, not user input
     events_before = _columns(conn, "events")
     if events_before and "raw_hash" not in events_before:
@@ -117,6 +107,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         )
     if events_before and "repeat_count" not in events_before:
         _add_repeat_count(conn)
+    if events_before and "pid" not in events_before:
+        _add_pid_and_max_auth(conn)
     conn.executescript(SCHEMA)
     conn.commit()
 
@@ -137,6 +129,21 @@ def _add_repeat_count(conn: sqlite3.Connection) -> None:
         rows = conn.execute("SELECT id, raw FROM events WHERE raw LIKE '%message repeated%'").fetchall()
         conn.executemany("UPDATE events SET repeat_count = ? WHERE id = ?",
                          [(extract_repeat_count(raw), event_id) for event_id, raw in rows])
+
+
+def _add_pid_and_max_auth(conn: sqlite3.Connection) -> None:
+    """Upgrade an older events table: add pid and mark "Too many authentication failures" lines."""
+    from soc.ingest.syslog import extract_pid  # local import avoids a cycle
+
+    log.warning("Adding pid and max_auth_exceeded to an older database.")
+    with conn:
+        conn.execute("ALTER TABLE events ADD COLUMN pid INTEGER")
+        rows = conn.execute("SELECT id, raw FROM events").fetchall()
+        conn.executemany("UPDATE events SET pid = ? WHERE id = ?",
+                         [(extract_pid(raw.partition("\n")[0]), event_id) for event_id, raw in rows])
+        conn.execute("UPDATE events SET event_type = 'max_auth_exceeded' "
+                     "WHERE event_type IN ('preauth_disconnect', 'other') "
+                     "AND raw LIKE '%Too many authentication failures%'")
 
 
 def count_by_event_type(conn: sqlite3.Connection) -> dict[str, int]:

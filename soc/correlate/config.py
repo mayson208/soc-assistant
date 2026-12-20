@@ -6,22 +6,25 @@ alert. The next alert after that opens a new incident.
 
 Severity score (1-10), a deliberately simple formula:
 
-    score = points of the most severe alert in the incident
-          + 1 for every extra different rule (at most +3)
-          capped at 9
+    If any alert is critical (rule 5a: root logged in; rule 3b: an IP that
+    already fired rule 1, 2 or 4 logged in), the score is 10.
 
-    Any rule-3 alert (login success after failures) or rule-5a alert
-    (successful root login) makes the incident critical: score 10.
-    Both mean the attacker may be in.
+    Otherwise:
+    score = points of the most severe alert (low 2, medium 4, high 8)
+          + 1 for every extra *independent* rule, at most +2
+            (context rules 5b and 7 are shown but add nothing)
+          + 1 volume bump if the evidence holds 1,000+ failed attempts
+            or 50+ different user names
+          capped at 9
 
     Label: 1-3 low, 4-6 medium, 7-9 high, 10 critical.
 
 Examples with the default rules:
-    preauth flood only (low)                                2 -> low
-    brute force only (medium)                               4 -> medium
-    brute force + spraying + enumeration (3 rules)          6 -> medium
-    those three + failed root logins or a flood (4 rules)   7 -> high
-    anything with a successful login from the attacker      10 -> critical
+    failed root logins only (5b)                         2 -> low, and noise
+    brute force only                                     4 -> medium (5 with volume)
+    brute force + spraying + enumeration                 6 -> medium (7 high with volume)
+    rule 3a (5+ failures, then a login)                  8 -> high
+    rule 5a or 3b                                       10 -> critical
 """
 
 from __future__ import annotations
@@ -31,15 +34,23 @@ CORRELATE_CONFIG: dict = {
     "window_hours": 24,
     # Alerts from these rules are grouped by user instead of by IP.
     "group_by_user_rules": ["distributed_attack_on_user"],
-    # Points for an alert's own severity.
-    "severity_points": {"low": 2, "medium": 4, "high": 7, "critical": 10},
-    # Extra points for each additional different rule in the incident, and the most it can add.
+    # Points for an alert's own severity. Any critical alert makes the incident critical.
+    "severity_points": {"low": 2, "medium": 4, "high": 8, "critical": 10},
+    # Rules that add context to an incident but never count toward the rule bonus.
+    "context_rules": ["root_login_attempt", "preauth_disconnect_flood"],
+    # Extra points for each additional independent rule, and the most it can add.
     "extra_rule_bonus": 1,
-    "max_bonus": 3,
+    "max_bonus": 2,
+    # Volume bump: +1 when the evidence holds this many failed attempts or user names.
+    "volume_bump": 1,
+    "volume_min_attempts": 1000,
+    "volume_min_users": 50,
     # Highest score without a critical alert.
     "max_non_critical_score": 9,
-    # Alerts from these rules (or with severity "critical") make the incident critical.
-    "critical_rules": ["success_after_failures", "root_login_success"],
+    # An incident made only of these rules is background noise (noise = 1).
+    "noise_rules": ["root_login_attempt"],
+    # MITRE id added when "Too many authentication failures" lines are attached as evidence.
+    "max_auth_mitre": "T1110.001",
     # Lowest score for each label, checked from the top down.
     "labels": [(10, "critical"), (7, "high"), (4, "medium"), (1, "low")],
 }
