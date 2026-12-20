@@ -75,3 +75,21 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
   hundreds of IPs) merge most of the full log into a few giant incidents.
 - Bug avoided: re-running detection replaces alerts with new ids, which would leave incidents pointing at
   the wrong alerts. `save_alerts` now deletes incidents too.
+
+### Step 3 review changes from sec-analyst and QA (2026-12-20)
+
+- New event type `max_auth_exceeded` for "Disconnecting: Too many authentication failures" (37,298 lines in the
+  full log). No rule counts it (no double counting); correlation attaches it to the IP's incident as evidence
+  (36,767 attached on the full log). Rule 7 dropped from 553 to **350** alerts.
+- Rule 5b now also needs 2+ different sshd PIDs, so one client using up its tries in a single connection is
+  not an alert (full log 814 → 497). This removed almost all of the 306 "failed root logins only" incidents;
+  the 11 left are flagged `noise = 1`.
+- Score: rules 5b and 7 are context (no rule bonus), bonus capped at +2, +1 volume bump for 1,000+ attempts or
+  50+ users (47 incidents on the full log), rule 3a is high (8), only 5a and 3b are critical.
+  Brute force alone now tops out at medium.
+- Rule 3 alerts store `n_fail` and `first_seen_user_ip`. The curi hit is n_fail 5 (attempt_count 6 includes the
+  success line) and first_seen_user_ip 1.
+- Rule-6 user incidents list overlapping IP incidents in `related_incidents` (23 of 26 have at least one).
+- `incident_key` (sha1 of group_key + start_time) is stable across re-runs; ids are not. Summaries key on it.
+- Results: 2k sample 26 alerts → 8 incidents (6 medium, 2 low/noise). Full log 2,187 alerts → 417 incidents
+  (0 critical, 17 high, 389 medium, 11 low).

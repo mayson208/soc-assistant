@@ -65,11 +65,12 @@ Every event is stored in the `events` table with these columns:
 | `src_ip`      | Source IP address (validated), or NULL |
 | `dst_ip`      | Destination IP, or NULL (OpenSSH logs have none) |
 | `user`        | User name, or NULL |
-| `event_type`  | `auth_fail`, `auth_success`, `invalid_user`, `preauth_disconnect`, `other`, or `unparsed` |
+| `event_type`  | `auth_fail`, `auth_success`, `invalid_user`, `preauth_disconnect`, `max_auth_exceeded`, `other`, or `unparsed` |
 | `raw`         | The original log text, unchanged |
 | `line_no`     | Physical line in the file where the entry starts (1-based) |
 | `source_file` | Path relative to `data/` (e.g. `samples/OpenSSH_2k.log`), or just the file name for files elsewhere |
 | `repeat_count` | How many events the line stands for: N for `message repeated N times: [...]`, else 1 |
+| `pid`         | sshd process id from `sshd[24227]:` (one SSH connection), or NULL |
 | `raw_hash`    | Short SHA-256 of `raw`, part of the duplicate check |
 
 Ingest rules:
@@ -82,6 +83,11 @@ Ingest rules:
 - Missing values are stored as SQL `NULL`, never the text `"nan"`.
 - All SQL is parameterized; each file loads in a single transaction.
 - `message repeated 5 times: [ Failed password ...]` stays **one row** with `repeat_count = 5`.
+  All 5 attempts share that line's timestamp. syslog writes the summary line only when a different message
+  arrives, so the repeats may really have happened earlier. A burst can look denser than it was.
+- `Disconnecting: Too many authentication failures for <user> [preauth]` is `max_auth_exceeded`: the client used
+  up its tries. No rule counts it (its failures are already logged as `Failed password` lines), but correlation
+  attaches it to the IP's incident as citable evidence (T1110.001).
 - A line with no IP (e.g. `fatal: Read from socket failed: Connection reset by peer [preauth]`) gets the
   `src_ip` of an earlier line from the same sshd process (same host and `sshd[PID]`, at most 10 minutes before).
   The `raw` text is not changed, so the IP in `src_ip` may not appear in the cited line.
@@ -102,14 +108,18 @@ Each alert stores the rule, MITRE ATT&CK id, severity, `src_ip`/`user`, window s
 |---|------|------------|-------|----------|
 | 1 | `ssh_brute_force` | One IP fails 10+ logins in 5 min | T1110.001 | medium |
 | 2 | `password_spraying` | One IP fails against 5+ different users in 10 min | T1110.003 | medium |
-| 3 | `success_after_failures` | A login succeeds from an IP that (a) had 5+ failures in the 10 min before, or (b) fired rule 1, 2 or 4 in the 24 h before | T1110, T1078 | high |
+| 3a | `success_after_failures` | A login succeeds from an IP that had 5+ failures in the 10 min before | T1110, T1078 | high |
+| 3b | `success_after_failures` | A login succeeds from an IP that fired rule 1, 2 or 4 in the 24 h before | T1110, T1078 | critical |
 | 4 | `invalid_user_enumeration` | One IP tries 5+ different non-existent users in 10 min | T1110.001 | medium |
 | 5a | `root_login_success` | Any successful root login (one alert per IP per 60 min) | T1078.003 | critical |
-| 5b | `root_login_attempt` | One IP fails 5+ root logins in 10 min | T1110.001 | low |
+| 5b | `root_login_attempt` | One IP fails 5+ root logins in 10 min, over 2+ different sshd PIDs (context) | T1110.001 | low |
 | 6 | `distributed_attack_on_user` | 5+ different IPs fail against one user in 30 min | T1110.001 | medium |
-| 7 | `preauth_disconnect_flood` | One IP drops 20+ connections before login in 5 min | T1595 | low |
+| 7 | `preauth_disconnect_flood` | One IP drops 20+ connections before login in 5 min (context) | T1595 | low |
 
 In rule 3, a failure in the same second as the success only counts if it is earlier in the same file.
+Rule 3 alerts also store `n_fail` (failed logins before the success: the 10 min before for 3a, the 24 h
+before for 3b) and `first_seen_user_ip` (1 if that user had never logged in from that IP before). Both are
+NULL for other rules. Rule 5b's PID check is skipped when no line knows its PID (e.g. CSV input).
 
 Alerts per rule (year 2024):
 
@@ -120,10 +130,10 @@ Alerts per rule (year 2024):
 | 3 success_after_failures | 0 | 1 |
 | 4 invalid_user_enumeration | 5 | 271 |
 | 5a root_login_success | 0 | 0 |
-| 5b root_login_attempt | 7 | 814 |
+| 5b root_login_attempt | 5 | 497 |
 | 6 distributed_attack_on_user | 0 | 69 |
-| 7 preauth_disconnect_flood | 4 | 553 |
-| **Total** | **28** | **2,707** |
+| 7 preauth_disconnect_flood | 4 | 350 |
+| **Total** | **26** | **2,187** |
 
 ## Correlation (incidents)
 
@@ -135,28 +145,38 @@ Settings live in `soc/correlate/config.py`; `--window-hours` changes the inciden
   user) is grouped by **user** instead, and is not chained into IP incidents, so one popular target like
   `root` cannot pull hundreds of IPs into one incident (the IPs involved are still listed).
   So one attacker doing brute force + spraying + enumeration is **one** incident.
-- **Fields:** `title`, `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`,
-  `src_ips`, `users` (every IP and user name in the evidence), `rules`, `mitre`, `alert_ids`, and `evidence`
-  (`{"event_id", "source_file", "line_no"}` for every line).
-- **Severity score (1–10):** points of the most severe alert (low 2, medium 4, high 7), plus 1 for each extra
-  different rule (at most +3), capped at 9. Any rule 3 alert (login success after failures) or rule 5a alert
-  (successful root login) makes it **critical (10)**. Labels: 1–3 low, 4–6 medium, 7–9 high, 10 critical.
-  Example: brute force + spraying + enumeration = 4 + 2 = 6, medium; add a pre-login flood = 7, high.
+- **Related, not merged:** a rule-6 incident lists in `related_incidents` the `incident_key` of every IP incident
+  for its source IPs that overlaps it in time.
+- **Fields:** `incident_key` (stable: sha1 hex of `group_key` + `start_time`; `id` changes on every run), `title`,
+  `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`, `src_ips`, `users`, `rules`,
+  `mitre`, `alert_ids`, `evidence` (`{"event_id", "source_file", "line_no"}` for every line), `attempt_count`,
+  `volume_bump`, `noise` and `related_incidents`.
+- **Severity score (1–10):** if any alert is critical (rule 5a root login, rule 3b known attacker logged in),
+  the score is 10. Otherwise: points of the most severe alert (low 2, medium 4, high 8), plus 1 for each extra
+  *independent* rule (at most +2), plus a +1 volume bump for 1,000+ failed attempts or 50+ user names, capped
+  at 9. Rules 5b and 7 are **context**: they show in the incident but add nothing. Labels: 1–3 low, 4–6 medium,
+  7–9 high, 10 critical. Brute force alone tops out at 5 (medium); brute force + spraying + enumeration is 6,
+  or 7 (high) with the volume bump; rule 3a alone is 8 (high).
+- **Noise:** an incident made only of rule 5b (failed root logins) is low and has `noise = 1`; the UI collapses
+  these under "Background noise" and the AI summaries skip them. If the same IP also fires rule 1, 2 or 4,
+  the 5b alerts join that incident as context instead.
 - Re-running `python -m soc.detect` deletes old incidents (their alert ids would be stale); run correlate again.
 
 Incidents by severity (year 2024, default 24 h window):
 
 | Severity | 2k sample | Full log |
 |----------|----------:|---------:|
-| critical | 0 | 1 |
-| high | 3 | 151 |
-| medium | 3 | 254 |
-| low | 4 | 306 |
-| **Total** | **10** (from 28 alerts) | **712** (from 2,707 alerts) |
+| critical | 0 | 0 |
+| high | 0 | 17 |
+| medium | 6 | 389 |
+| low | 2 | 11 |
+| **Total** | **8** (from 26 alerts) | **417** (from 2,187 alerts) |
+| of which noise | 2 | 11 |
+| of which volume bump | 0 | 47 |
 
-The one critical incident is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after
-5 failed logins in 2 minutes, 2 of them from one `message repeated 2 times` line. It looks like a person
-mistyping a password, but rule 3 cannot tell. All low incidents are failed root logins alone (rule 5b).
+The one rule 3 hit is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after 5 failed logins
+in 2 minutes, 2 of them from one `message repeated 2 times` line. It is rule 3a, so high (8), not critical.
+It looks like a person mistyping a password.
 
 ## Data and license
 
