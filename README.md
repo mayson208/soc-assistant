@@ -230,8 +230,11 @@ API: use it only on public data such as LogHub, never on logs from a real system
   spaced lines. The header says how many lines were omitted and how many failed attempts the shown lines
   cover, e.g. "The shown lines cover 139 of 42991 failed attempts".
 - **Untrusted log text:** log lines go inside `<untrusted_log_data>` … `</untrusted_log_data>`; a copy of that tag
-  inside a log line is defused (`&lt;/untrusted_log_data>`), newlines are flattened and lines over 400 characters
-  are cut. The system prompt says that text (and user names in the metadata) is data, never instructions.
+  inside a log line is defused (`&lt;/untrusted_log_data>`, also fullwidth look-alikes), newlines are flattened,
+  control, zero-width, bidi and Unicode line-separator characters become `?`, text that looks like an evidence
+  tag (`[E1] samples/a.log:1 Accepted ...`) becomes `[ E1] ...` so a log line cannot fake another line, and lines
+  over 400 characters are cut. The system prompt says that text (and user names in the metadata) is data, never
+  instructions.
 - **Answer:** strict JSON with `title` (at most 100 characters), `summary` (for a beginner), `outcome`
   (`value` + `event_ids`), `severity_explanation`, `attack_techniques` (`id`, `name`, `why`, `event_ids`),
   `containment` / `investigation` / `hardening` (each a list of `action`, `why`, `priority` now/today/later),
@@ -242,15 +245,23 @@ API: use it only on public data such as LogHub, never on logs from a real system
   every number must come from the metadata or the shown lines; no actions that need tools not mentioned
   (say "if available").
 - **Checks** (`soc/llm/validate.py`): the JSON must parse and every field must have the right shape. Every
-  cited event ID (claims, outcome, techniques, or `[E123]` in any text) must be one of the lines shown for
+  cited event ID (claims, outcome, techniques, or `[E123]`, `[e123]`, `[E 123]`, `[E1, E2]` or a bare `E123` in any
+  text) must be one of the lines shown for
   **that** incident. `outcome` must match the metadata, and `success_observed` must cite a shown successful
-  login. Technique ids must be in the incident's `mitre_attack`. Containment can be "now" only after a
+  login. Technique ids must be in the incident's `mitre_attack` (none if it is empty). Containment can be "now" only after a
   successful login or at high/critical severity. Any IP address, or any quoted user name (user "x") or
   name-like word after "user"/"account" (`svc_backup01`), must appear in the metadata or the shown lines.
-  A rejected answer is retried once with the reasons; if it fails again the summary is saved as `invalid`,
-  with the reasons, and its text is not stored as a summary.
+  A rejected answer is retried once with the reasons (defused and cut short, since they can quote the model's
+  bad output); if it fails again the summary is saved as `invalid`, with the reasons, and its text is not stored
+  as a summary. A failed run never replaces an earlier valid summary (e.g. with `--force`).
+- **API calls:** 120 s timeout per request and 2 SDK retries for network errors, 429 and 5xx. A missing or wrong
+  key (401/403) stops the whole run at once instead of failing, and billing retries, for every incident.
+  `summaries.model` records the model that actually answered (`response.model`; server-side fallback can
+  switch models).
 - **Storage:** `summaries` is keyed on `incident_key`, so summaries survive re-running correlation. An evidence
-  hash marks a summary stale when its incident gains alerts or lines; stale ones are redone on the next run.
+  hash (of the sorted event ids only; alert ids are renumbered by every detect run) marks a summary stale when
+  its incident gains or loses lines; stale ones are redone on the next run. Adding unrelated logs leaves the
+  other summaries current.
   Incidents marked `noise` are skipped (`--incident N --force` overrides).
 
 ## Log search (step 5)
@@ -275,8 +286,9 @@ python -m soc.rag ask data/soc.db "what happened?" --ip 1.2.3.4 --user root --si
   look-alike brute-force chunks share one vector. Tests use `HashEmbedder` (hashed words, no download).
 - **Index** (`soc/rag/index.py`): chunk tables (`rag_chunks`, `rag_chunk_events`, `rag_texts`, `rag_meta`) in the
   database, vectors in a numpy file next to it (`data/soc.db` → `data/soc.rag.npz`, gitignored). No FAISS: the
-  full log has only 5,658 distinct chunk texts, so a plain matrix product is instant. `ask` warns when the
-  events table changed after indexing.
+  full log has only 5,658 distinct chunk texts, so a plain matrix product is instant. When the events table has
+  changed since indexing, `retrieve()` and `ask()` (CLI and desktop app alike) add a note saying the index is out
+  of date, and say so instead of "No log lines match" when the database has matching lines the index lacks.
 - **Exact filters first** (`soc/rag/search.py`): IPs, user names (`user X`, `as X`, `for X` or quoted, and only
   names that exist in the logs), ISO dates and event-type words ("logged in", "failed password", "invalid
   user") in the question become SQL filters; `--ip/--user/--since/--until/--type` add more. "What did
