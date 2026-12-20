@@ -29,13 +29,21 @@ _USER_PATTERNS = [
 ]
 
 
+# "message repeated 5 times: [ Failed password ...]": one line that stands for 5.
+_REPEAT_RE = re.compile(r"\bmessage repeated (\d+) times\b")
+
+# Lines ending in "[preauth]" that mean the client went away before logging in.
+_PREAUTH_DISCONNECT_WORDS = ("disconnect", "closed", "read from socket failed: connection reset by peer")
+
+
 def classify_message(message: str) -> str:
     """Return the event_type for an sshd message.
 
     auth_success       - "Accepted password" / "Accepted publickey"
     auth_fail          - "Failed password"
     invalid_user       - "Invalid user"
-    preauth_disconnect - a "[preauth]" line about a disconnect or closed connection
+    preauth_disconnect - a "[preauth]" line about a disconnect, a closed connection or
+                         "Read from socket failed: Connection reset by peer"
     other              - anything else
     """
     if "Accepted password" in message or "Accepted publickey" in message:
@@ -46,7 +54,7 @@ def classify_message(message: str) -> str:
         return "invalid_user"
     if "[preauth]" in message:
         lowered = message.lower()
-        if "disconnect" in lowered or "closed" in lowered:
+        if any(word in lowered for word in _PREAUTH_DISCONNECT_WORDS):
             return "preauth_disconnect"
     return "other"
 
@@ -70,3 +78,11 @@ def extract_user(message: str) -> str | None:
         if match:
             return match.group(1) or None  # an empty name ("Invalid user  from") becomes None
     return None
+
+
+def extract_repeat_count(message: str) -> int:
+    """How many events one line stands for: N for "message repeated N times", else 1."""
+    match = _REPEAT_RE.search(message)
+    if match and int(match.group(1)) >= 1:
+        return int(match.group(1))
+    return 1

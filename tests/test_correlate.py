@@ -9,7 +9,7 @@ from soc.correlate import CORRELATE_CONFIG, build_incidents, correlate, load_inc
 from soc.correlate.__main__ import main as correlate_main
 from soc.correlate.incidents import group_alerts, group_key
 from soc.db import connect
-from soc.detect import Alert, detect
+from soc.detect import Alert, Evidence, detect
 from soc.ingest import load_events, parse_syslog
 from tests.conftest import FIXTURES
 
@@ -21,9 +21,10 @@ RULE_DEFAULTS = {
     "password_spraying": ("T1110.003", "medium"),
     "success_after_failures": ("T1110, T1078", "high"),
     "invalid_user_enumeration": ("T1110.001", "medium"),
-    "root_login_attempt": ("T1110.001", "medium"),
+    "root_login_success": ("T1078.003", "critical"),
+    "root_login_attempt": ("T1110.001", "low"),
     "distributed_attack_on_user": ("T1110.001", "medium"),
-    "preauth_disconnect_flood": ("T1046", "low"),
+    "preauth_disconnect_flood": ("T1595", "low"),
 }
 
 _next_id = iter(range(1, 10_000))
@@ -34,31 +35,40 @@ def at(minutes: float) -> str:
     return (START + pd.Timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def lines(*numbers: int) -> list[Evidence]:
+    """Evidence for these lines of test.log (the event id is the line number)."""
+    return [Evidence(n, "test.log", n) for n in numbers]
+
+
 def alert(rule: str, start: float, end: float, ip: str | None = "203.0.113.1",
-          user: str | None = None, lines: list[int] | None = None, **overrides) -> Alert:
+          user: str | None = None, evidence: list[Evidence] | None = None, **overrides) -> Alert:
     """Build an Alert from minutes after 10:00. Gets a unique id."""
     mitre, severity = RULE_DEFAULTS[rule]
     number = next(_next_id)
     fields = dict(rule=rule, mitre=mitre, severity=severity, src_ip=ip, user=user,
-                  window_start=at(start), window_end=at(end), line_nos=lines or [number],
-                  event_ids=[number], id=number)
+                  window_start=at(start), window_end=at(end),
+                  evidence=evidence or lines(1000 + number), id=number)
     fields.update(overrides)
     return Alert(**fields)
 
 
 def root_success(minute: float, ip: str | None = "203.0.113.1") -> Alert:
-    """A rule-5 'successful root login' alert."""
-    return alert("root_login_attempt", minute, minute, ip=ip, user="root",
-                 mitre="T1078.003", severity="high")
+    """A rule-5a 'successful root login' alert."""
+    return alert("root_login_success", minute, minute, ip=ip, user="root")
+
+
+def line_nos(incident) -> list[int]:
+    """The line numbers of an incident's evidence."""
+    return [item.line_no for item in incident.evidence]
 
 
 # ---------- grouping ----------
 
 def test_brute_force_spraying_and_enumeration_from_one_ip_are_one_incident():
     alerts = [
-        alert("invalid_user_enumeration", 0, 4, lines=[1, 2, 3]),
-        alert("ssh_brute_force", 5, 8, lines=[10, 11, 12]),
-        alert("password_spraying", 5, 9, lines=[10, 12, 13]),
+        alert("invalid_user_enumeration", 0, 4, evidence=lines(1, 2, 3)),
+        alert("ssh_brute_force", 5, 8, evidence=lines(10, 11, 12)),
+        alert("password_spraying", 5, 9, evidence=lines(10, 12, 13)),
     ]
     (incident,) = build_incidents(alerts)
     assert incident.rules == ["ssh_brute_force", "password_spraying", "invalid_user_enumeration"]
@@ -66,30 +76,35 @@ def test_brute_force_spraying_and_enumeration_from_one_ip_are_one_incident():
     assert incident.src_ips == ["203.0.113.1"]
     assert incident.start_time == at(0)
     assert incident.end_time == at(9)
-    assert incident.line_nos == [1, 2, 3, 10, 11, 12, 13]  # union, no repeats
+    assert line_nos(incident) == [1, 2, 3, 10, 11, 12, 13]  # union, no repeats
+    assert {item.source_file for item in incident.evidence} == {"test.log"}
     assert incident.alert_ids == sorted(a.id for a in alerts)
     assert incident.title == "Brute force, password spraying and user enumeration from 203.0.113.1"
 
 
-def test_gap_of_exactly_30_min_joins_but_31_min_splits():
-    joined = [alert("ssh_brute_force", 0, 5), alert("password_spraying", 35, 40)]
+DAY = 24 * 60  # minutes
+
+
+def test_alert_starting_exactly_24h_after_the_first_joins_but_one_minute_later_splits():
+    joined = [alert("ssh_brute_force", 0, 5), alert("password_spraying", DAY, DAY + 5)]
     assert len(build_incidents(joined)) == 1
-    split = [alert("ssh_brute_force", 0, 5), alert("password_spraying", 36, 40)]
+    split = [alert("ssh_brute_force", 0, 5), alert("password_spraying", DAY + 1, DAY + 5)]
     assert len(build_incidents(split)) == 2
 
 
-def test_chain_of_alerts_joins_through_the_latest_end():
-    # A long alert (0-60) keeps the incident open: an alert at 80 is 20 min after its end.
-    alerts = [alert("ssh_brute_force", 0, 60), alert("password_spraying", 10, 12),
-              alert("invalid_user_enumeration", 80, 85)]
-    (incident,) = build_incidents(alerts)
-    assert len(incident.alert_ids) == 3
+def test_window_is_counted_from_the_first_alert_not_chained():
+    # Alerts at 0 h, 20 h and 34 h: the third is only 14 h after the second,
+    # but 34 h after the incident's first alert, so it starts a new incident.
+    hour = 60
+    alerts = [alert("ssh_brute_force", 0, 5), alert("ssh_brute_force", 20 * hour, 20 * hour + 5),
+              alert("ssh_brute_force", 34 * hour, 34 * hour + 5)]
+    assert [len(inc.alert_ids) for inc in build_incidents(alerts)] == [2, 1]
 
 
-def test_gap_is_configurable():
-    alerts = [alert("ssh_brute_force", 0, 5), alert("password_spraying", 20, 25)]
+def test_window_is_configurable():
+    alerts = [alert("ssh_brute_force", 0, 5), alert("password_spraying", 120, 125)]
     assert len(build_incidents(alerts)) == 1
-    assert len(build_incidents(alerts, config={**CORRELATE_CONFIG, "gap_minutes": 10})) == 2
+    assert len(build_incidents(alerts, config={**CORRELATE_CONFIG, "window_hours": 1})) == 2
 
 
 def test_different_ips_are_different_incidents():
@@ -113,7 +128,7 @@ def test_rule_6_groups_by_user_and_does_not_chain_into_ip_incidents():
 
 def test_rule_6_incident_lists_every_ip_from_the_evidence():
     distributed = alert("distributed_attack_on_user", 0, 20, ip=None, user="admin",
-                        event_ids=[1, 2, 3])
+                        evidence=lines(1, 2, 3))
     lookup = {1: ("203.0.113.1", "admin"), 2: ("203.0.113.2", "admin"), 3: ("203.0.113.3", "admin")}
     (incident,) = build_incidents([distributed], lookup)
     assert incident.src_ips == ["203.0.113.1", "203.0.113.2", "203.0.113.3"]
@@ -159,7 +174,7 @@ def test_success_after_failures_is_critical():
 
 def test_successful_root_login_is_critical_but_failed_root_logins_are_not():
     assert severity_score([root_success(0)]) == (10, "critical")
-    assert severity_score([alert("root_login_attempt", 0, 5, user="root")]) == (4, "medium")
+    assert severity_score([alert("root_login_attempt", 0, 5, user="root")]) == (2, "low")
     (incident,) = build_incidents([root_success(0)])
     assert incident.title == "Successful root login from 203.0.113.1"
 
@@ -187,19 +202,20 @@ def test_multi_stage_fixture_end_to_end(conn):
     assert main.rules == ["ssh_brute_force", "password_spraying", "invalid_user_enumeration"]
     assert (main.score, main.severity) == (6, "medium")
     assert main.end_time == "2024-12-10T10:06:50.000Z"
-    assert main.line_nos == list(range(1, 7)) + list(range(17, 29))
+    assert line_nos(main) == list(range(1, 7)) + list(range(17, 29))
+    assert {item.source_file for item in main.evidence} == {"multi_stage_attack.log"}
     assert main.users == ["admin", "alice", "bob", "carol", "dave", "erin",
                           "ftpuser", "guest", "oracle", "pi", "test", "ubuntu"]
     assert len(main.alert_ids) == 3
 
-    # The same IP returning 3 hours later is a separate incident.
-    later = by_start[("ip:203.0.113.77", "2024-12-10T13:00:00.000Z")]
+    # The same IP returning 27 hours later is a separate incident.
+    later = by_start[("ip:203.0.113.77", "2024-12-11T13:00:00.000Z")]
     assert later.rules == ["ssh_brute_force"]
-    assert later.line_nos == list(range(29, 39))
+    assert line_nos(later) == list(range(29, 39))
 
     # A different attacker active at the same time stays separate.
     other = by_start[("ip:198.51.100.30", "2024-12-10T10:02:00.000Z")]
-    assert other.line_nos == list(range(7, 17))
+    assert line_nos(other) == list(range(7, 17))
 
 
 def test_attack_scenario_root_success_is_critical(conn):
@@ -208,9 +224,11 @@ def test_attack_scenario_root_success_is_critical(conn):
     assert set(incidents) == {"ip:203.0.113.50", "ip:198.51.100.20"}
     root = incidents["ip:203.0.113.50"]
     assert (root.score, root.severity) == (10, "critical")
-    assert root.rules == ["success_after_failures", "root_login_attempt"]
+    assert root.rules == ["success_after_failures", "root_login_success", "root_login_attempt"]
     assert root.mitre == ["T1078", "T1078.003", "T1110", "T1110.001"]
-    assert root.line_nos == [1, 2, 3, 4, 5, 6, 7]
+    assert line_nos(root) == [1, 2, 3, 4, 5, 6, 7]
+    assert root.title == ("Login success after failures, successful root login and failed root logins "
+                          "from 203.0.113.50")
     spray = incidents["ip:198.51.100.20"]
     assert (spray.score, spray.severity) == (5, "medium")
 
@@ -256,13 +274,13 @@ def test_cli_prints_counts_by_severity(tmp_path, capsys):
     assert "[critical 10]" in out
 
 
-def test_cli_gap_option(tmp_path, capsys):
+def test_cli_window_option(tmp_path, capsys):
     db = tmp_path / "soc.db"
     conn = connect(db)
     _detect_fixture(conn, "multi_stage_attack.log")
     conn.close()
-    # With a 1-minute gap the enumeration (ends 10:00:50) and the brute force (starts 10:05) split.
-    assert correlate_main([str(db), "--gap-minutes", "1"]) == 0
+    # With a 3-minute window the enumeration (starts 10:00) and the brute force (starts 10:05) split.
+    assert correlate_main([str(db), "--window-hours", "0.05"]) == 0
     assert "4 incidents from" in capsys.readouterr().out
 
 

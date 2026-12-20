@@ -12,6 +12,7 @@ from pathlib import Path
 
 from soc.db import connect
 from soc.detect import RULES, detect
+from soc.detect.config import RULE_NUMBERS
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,11 +34,11 @@ def main(argv: list[str] | None = None) -> int:
 
     counts = Counter(alert.rule for alert in alerts)
     print(f"{len(alerts)} alerts saved to {args.db}")
-    for number, rule in enumerate(RULES, start=1):
-        print(f"  {number}. {rule:<28} {counts.get(rule, 0)}")
+    for rule in RULES:
+        print(f"  {RULE_NUMBERS[rule] + '.':<4}{rule:<28} {counts.get(rule, 0)}")
     for alert in alerts[: args.show]:
         print(f"- [{alert.severity}] {alert.rule} ({alert.mitre}) {alert.window_start}: "
-              f"{alert.description} (lines {_short(alert.line_nos)})")
+              f"{alert.description} ({alert.evidence[0].source_file} lines {_short(alert.line_nos)})")
     return 0
 
 

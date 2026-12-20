@@ -19,7 +19,7 @@ def correlate(conn: sqlite3.Connection, **overrides) -> list[Incident]:
     """Group the saved alerts into incidents and save them. Returns the incidents.
 
     Any setting in CORRELATE_CONFIG can be changed for this run, e.g.
-    ``correlate(conn, gap_minutes=10)``.
+    ``correlate(conn, window_hours=12)``.
     """
     unknown = set(overrides) - set(CORRELATE_CONFIG)
     if unknown:

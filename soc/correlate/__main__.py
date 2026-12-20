@@ -1,7 +1,7 @@
 """Command line: group saved alerts into incidents and print a summary.
 
     python -m soc.correlate data/soc.db
-    python -m soc.correlate data/soc.db --gap-minutes 10
+    python -m soc.correlate data/soc.db --window-hours 12
 """
 
 from __future__ import annotations
@@ -21,13 +21,14 @@ def main(argv: list[str] | None = None) -> int:
     """Build incidents from alerts, save them, print counts and the top incidents."""
     parser = argparse.ArgumentParser(description="Group alerts into incidents and save them.")
     parser.add_argument("db", help="SQLite database after python -m soc.detect")
-    parser.add_argument("--gap-minutes", type=float, default=CORRELATE_CONFIG["gap_minutes"],
-                        help="join alerts this close together (default: %(default)s)")
+    parser.add_argument("--window-hours", type=float, default=CORRELATE_CONFIG["window_hours"],
+                        help="an incident holds alerts starting this soon after its first one "
+                             "(default: %(default)s)")
     parser.add_argument("--show", type=int, default=5, help="how many top incidents to print")
     args = parser.parse_args(argv)
 
-    if args.gap_minutes < 0:
-        parser.error("--gap-minutes must be 0 or more")
+    if args.window_hours < 0:
+        parser.error("--window-hours must be 0 or more")
     if not Path(args.db).is_file():
         print(f"No database at {args.db}. Load logs first with python -m soc.ingest.", file=sys.stderr)
         return 1
@@ -38,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
         if alert_count == 0:
             print("No alerts in the database. Run python -m soc.detect first.", file=sys.stderr)
             return 1
-        incidents = correlate(conn, gap_minutes=args.gap_minutes)
+        incidents = correlate(conn, window_hours=args.window_hours)
     finally:
         conn.close()
 
@@ -50,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     for incident in worst[: args.show]:
         print(f"- #{incident.id} [{incident.severity} {incident.score}] {incident.start_time} "
               f"{incident.title} ({_plural(len(incident.alert_ids), 'alert')}, "
-              f"{_plural(len(incident.line_nos), 'line')})")
+              f"{_plural(len(incident.evidence), 'line')})")
     return 0
 
 

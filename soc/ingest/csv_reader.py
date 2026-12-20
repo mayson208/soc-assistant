@@ -19,7 +19,7 @@ import csv
 import logging
 from pathlib import Path
 
-from soc.ingest.classify import classify_message, extract_ip, extract_user
+from soc.ingest.classify import classify_message, extract_ip, extract_repeat_count, extract_user
 from soc.ingest.events import (
     EVENT_TYPES, Event, clean_ip, clean_value, get_tz, parse_iso_timestamp, source_name, unparsed_event,
 )
@@ -39,6 +39,7 @@ COLUMN_ALIASES = {
     "event_type": "event_type",
     "raw": "raw",
     "message": "message", "msg": "message",
+    "repeat_count": "repeat_count", "count": "repeat_count",
 }
 
 
@@ -168,4 +169,12 @@ def _row_to_event(row: list[str], columns: list[str | None], text: str,
         line_no=line_no,
         source_file=source,
         host=values.get("host"),
+        repeat_count=_repeat_count(values.get("repeat_count"), message),
     )
+
+
+def _repeat_count(cell: str | None, message: str) -> int:
+    """The repeat_count column if it holds a whole number >= 1, else read it from the message."""
+    if cell is not None and cell.isdigit() and int(cell) >= 1:
+        return int(cell)
+    return extract_repeat_count(message)

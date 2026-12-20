@@ -39,6 +39,8 @@ class Event:
     line_no: int
     source_file: str
     host: str | None = None
+    # How many times sshd says this line happened ("message repeated 5 times: [...]").
+    repeat_count: int = 1
 
     def to_dict(self) -> dict:
         """Return the event as a plain dict (handy for SQL and tests)."""

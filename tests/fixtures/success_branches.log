@@ -1,0 +1,14 @@
+Dec 10 08:00:00 bastion sshd[900]: Failed password for oracle from 198.51.100.61 port 43000 ssh2
+Dec 10 08:00:10 bastion sshd[901]: Failed password for oracle from 198.51.100.61 port 43001 ssh2
+Dec 10 08:00:20 bastion sshd[902]: Failed password for oracle from 198.51.100.61 port 43002 ssh2
+Dec 10 08:00:30 bastion sshd[903]: Failed password for oracle from 198.51.100.61 port 43003 ssh2
+Dec 10 08:00:40 bastion sshd[904]: Failed password for oracle from 198.51.100.61 port 43004 ssh2
+Dec 10 08:00:50 bastion sshd[904]: message repeated 5 times: [ Failed password for oracle from 198.51.100.61 port 43004 ssh2]
+Dec 10 09:00:00 bastion sshd[950]: Accepted publickey for alice from 192.0.2.62 port 50000 ssh2
+Dec 10 10:00:00 bastion sshd[1000]: Failed password for deploy from 203.0.113.60 port 44000 ssh2
+Dec 10 10:00:10 bastion sshd[1001]: Failed password for deploy from 203.0.113.60 port 44001 ssh2
+Dec 10 10:00:20 bastion sshd[1002]: Failed password for deploy from 203.0.113.60 port 44002 ssh2
+Dec 10 10:00:30 bastion sshd[1003]: Failed password for deploy from 203.0.113.60 port 44003 ssh2
+Dec 10 10:00:40 bastion sshd[1004]: Failed password for deploy from 203.0.113.60 port 44004 ssh2
+Dec 10 10:02:00 bastion sshd[1010]: Accepted password for deploy from 203.0.113.60 port 44010 ssh2
+Dec 10 20:00:00 bastion sshd[1100]: Accepted password for oracle from 198.51.100.61 port 45000 ssh2

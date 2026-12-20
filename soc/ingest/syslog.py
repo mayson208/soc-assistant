@@ -11,6 +11,10 @@ Rules:
   - A line starting with a space or tab continues the previous entry.
   - Blank lines are skipped (and counted in the log message) and end the current entry.
   - Lines that cannot be read become event_type "unparsed"; nothing is dropped.
+  - "message repeated N times: [...]" sets repeat_count to N (still one row).
+  - A line with no IP (e.g. "fatal: Read from socket failed ... [preauth]") gets the
+    src_ip of an earlier line from the same sshd process (same host and PID, at most
+    SESSION_MAX_MINUTES before). The raw text is never changed.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ import re
 from datetime import datetime, tzinfo
 from pathlib import Path
 
-from soc.ingest.classify import classify_message, extract_ip, extract_user
+from soc.ingest.classify import classify_message, extract_ip, extract_repeat_count, extract_user
 from soc.ingest.events import Event, get_tz, parse_iso_timestamp, source_name, to_utc_iso, unparsed_event
 
 log = logging.getLogger(__name__)
@@ -43,6 +47,12 @@ RFC5424_RE = re.compile(
 
 # Modern rsyslog default: ISO timestamp, host, then the message.
 ISO_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T\S+) (?P<host>\S+) (?P<msg>.*)$")
+
+# "sshd[24227]: " -> program and process id, used to link lines of one SSH session.
+SESSION_RE = re.compile(r"\s(?P<app>[\w.-]+)\[(?P<pid>\d+)\]:\s")
+
+# How far back an earlier line of the same sshd process can lend its IP.
+SESSION_MAX_MINUTES = 10
 
 # If the month jumps backwards by this much (e.g. Dec -> Jan), a new year started.
 _ROLLOVER_GAP = 6
@@ -94,9 +104,40 @@ def parse_syslog(path: str | Path, year: int, default_tz: str = "UTC") -> list[E
             continue
         events.append(_parse_entry(raw, line_no, source, years, tz))
 
+    filled = fill_ips_from_sessions(events)
+    if filled:
+        log.info("%s: %d lines got their IP from an earlier line of the same sshd process", path.name, filled)
     unparsed = sum(1 for e in events if e.event_type == "unparsed")
     log.info("%s: %d entries, %d unparsed, %d blank lines skipped", path.name, len(events), unparsed, blank)
     return events
+
+
+def fill_ips_from_sessions(events: list[Event], max_minutes: float = SESSION_MAX_MINUTES) -> int:
+    """Give IP-less lines the IP of an earlier line from the same sshd process.
+
+    sshd writes one process per connection, so "sshd[24227]" lines belong to one
+    client. Process ids are reused over time, so only an IP seen at most
+    ``max_minutes`` earlier (same host, same program, same PID) is used.
+    Events are changed in place. Returns how many got an IP.
+    """
+    last_ip: dict[tuple, tuple[str, float]] = {}  # (host, app, pid) -> (ip, seconds)
+    filled = 0
+    for event in events:
+        if event.timestamp is None:
+            continue
+        match = SESSION_RE.search(event.raw.partition("\n")[0])
+        if match is None:
+            continue
+        key = (event.host, match["app"], match["pid"])
+        seconds = datetime.fromisoformat(event.timestamp).timestamp()
+        if event.src_ip:
+            last_ip[key] = (event.src_ip, seconds)
+        elif key in last_ip:
+            ip, seen = last_ip[key]
+            if 0 <= seconds - seen <= max_minutes * 60:
+                event.src_ip = ip
+                filled += 1
+    return filled
 
 
 def _read_entries(path: Path):
@@ -146,6 +187,7 @@ def _parse_entry(raw: str, line_no: int, source: str, years: _YearTracker, tz: t
         user=extract_user(msg),
         event_type=classify_message(msg),
         raw=raw,
+        repeat_count=extract_repeat_count(msg),
         line_no=line_no,
         source_file=source,
         host=host,

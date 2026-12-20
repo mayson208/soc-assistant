@@ -5,13 +5,24 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import pandas as pd
 
-EVENT_COLUMNS = "id, timestamp, src_ip, user, event_type, line_no, source_file"
+EVENT_COLUMNS = "id, timestamp, src_ip, user, event_type, line_no, source_file, repeat_count"
 
 ALERT_COLUMNS = ("rule", "mitre", "severity", "src_ip", "user", "window_start", "window_end",
-                 "event_count", "line_nos", "event_ids", "description")
+                 "event_count", "attempt_count", "evidence", "description")
+
+SEVERITIES = ("low", "medium", "high", "critical")
+
+
+class Evidence(NamedTuple):
+    """One log line behind an alert. event_id is unique; file + line is what a person reads."""
+
+    event_id: int
+    source_file: str
+    line_no: int
 
 
 @dataclass
@@ -20,20 +31,30 @@ class Alert:
 
     rule: str
     mitre: str
-    severity: str
+    severity: str  # low, medium, high or critical
     src_ip: str | None
     user: str | None
     window_start: str  # ISO 8601 UTC of the first evidence event
     window_end: str    # ISO 8601 UTC of the last evidence event
-    line_nos: list[int] = field(default_factory=list)
-    event_ids: list[int] = field(default_factory=list)
+    evidence: list[Evidence] = field(default_factory=list)
+    attempt_count: int = 0  # events the evidence lines stand for (adds up repeat_count)
     description: str = ""
     id: int | None = None  # alerts.id once saved to the database
 
     @property
     def event_count(self) -> int:
-        """How many events are evidence for this alert."""
-        return len(self.event_ids)
+        """How many log lines are evidence for this alert."""
+        return len(self.evidence)
+
+    @property
+    def event_ids(self) -> list[int]:
+        """The events.id of every evidence line."""
+        return [item.event_id for item in self.evidence]
+
+    @property
+    def line_nos(self) -> list[int]:
+        """Just the line numbers (handy in tests; cite ``evidence``, which has the file too)."""
+        return [item.line_no for item in self.evidence]
 
 
 def events_frame(conn: sqlite3.Connection) -> pd.DataFrame:
@@ -49,17 +70,24 @@ def events_frame(conn: sqlite3.Connection) -> pd.DataFrame:
 
 
 def add_time_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Add the ``t`` column (seconds since 1970, UTC) from ``timestamp``."""
+    """Add the ``t`` column (seconds since 1970, UTC) from ``timestamp``.
+
+    Also adds ``repeat_count`` = 1 if the frame has no such column.
+    """
     df = df.copy()
     when = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
     df["t"] = (when - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
+    if "repeat_count" not in df.columns:
+        df["repeat_count"] = 1
     return df
 
 
 def make_alert(rule: str, mitre: str, severity: str, rows: pd.DataFrame,
                src_ip: str | None, user: str | None, description: str) -> Alert:
     """Build an Alert from its evidence rows."""
-    rows = rows.sort_values(["t", "line_no"])
+    if severity not in SEVERITIES:
+        raise ValueError(f"Unknown severity {severity!r} for rule {rule}")
+    rows = rows.sort_values(["t", "source_file", "line_no"])
     return Alert(
         rule=rule,
         mitre=mitre,
@@ -68,8 +96,9 @@ def make_alert(rule: str, mitre: str, severity: str, rows: pd.DataFrame,
         user=user,
         window_start=rows["timestamp"].iloc[0],
         window_end=rows["timestamp"].iloc[-1],
-        line_nos=[int(n) for n in rows["line_no"]],
-        event_ids=[int(n) for n in rows["id"]],
+        evidence=[Evidence(int(i), str(f), int(n))
+                  for i, f, n in zip(rows["id"], rows["source_file"], rows["line_no"])],
+        attempt_count=int(rows["repeat_count"].sum()),
         description=description,
     )
 
@@ -93,12 +122,22 @@ def save_alerts(conn: sqlite3.Connection, alerts: list[Alert]) -> int:
     return len(rows)
 
 
+def evidence_to_json(evidence: list[Evidence]) -> str:
+    """Evidence as JSON: [{"event_id": 7, "source_file": "x.log", "line_no": 12}, ...]."""
+    return json.dumps([item._asdict() for item in evidence])
+
+
+def evidence_from_json(text: str) -> list[Evidence]:
+    """The reverse of evidence_to_json."""
+    return [Evidence(**item) for item in json.loads(text)]
+
+
 def _to_row(alert: Alert) -> tuple:
     """Turn an Alert into a tuple in ALERT_COLUMNS order (lists become JSON)."""
     return (
         alert.rule, alert.mitre, alert.severity, alert.src_ip, alert.user,
-        alert.window_start, alert.window_end, alert.event_count,
-        json.dumps(alert.line_nos), json.dumps(alert.event_ids), alert.description,
+        alert.window_start, alert.window_end, alert.event_count, alert.attempt_count,
+        evidence_to_json(alert.evidence), alert.description,
     )
 
 
@@ -106,14 +145,14 @@ def load_alerts(conn: sqlite3.Connection) -> list[Alert]:
     """Read every saved alert back from the database, oldest first."""
     rows = conn.execute(
         "SELECT id, rule, mitre, severity, src_ip, user, window_start, window_end, "
-        "line_nos, event_ids, description FROM alerts ORDER BY window_start, id"
+        "attempt_count, evidence, description FROM alerts ORDER BY window_start, id"
     ).fetchall()
     alerts = []
     for (alert_id, rule, mitre, severity, src_ip, user, start, end,
-         line_nos, event_ids, description) in rows:
+         attempts, evidence, description) in rows:
         alerts.append(Alert(
             id=alert_id, rule=rule, mitre=mitre, severity=severity, src_ip=src_ip, user=user,
-            window_start=start, window_end=end, line_nos=json.loads(line_nos),
-            event_ids=json.loads(event_ids), description=description,
+            window_start=start, window_end=end, evidence=evidence_from_json(evidence),
+            attempt_count=attempts, description=description,
         ))
     return alerts

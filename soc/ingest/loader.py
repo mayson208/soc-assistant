@@ -12,7 +12,7 @@ from soc.ingest.events import EVENT_TYPES, Event
 log = logging.getLogger(__name__)
 
 COLUMNS = ("timestamp", "host", "src_ip", "dst_ip", "user", "event_type", "raw", "line_no", "source_file",
-           "raw_hash")
+           "repeat_count", "raw_hash")
 
 # Parameterized: values are passed separately, never pasted into the SQL text.
 # ON CONFLICT ... DO NOTHING skips rows whose (source_file, line_no, raw_hash)
@@ -48,6 +48,8 @@ def _to_row(event: Event) -> tuple:
         raise ValueError(f"Unknown event_type {event.event_type!r} at line {event.line_no}")
     if not isinstance(event.line_no, int) or event.line_no < 1:
         raise ValueError(f"line_no must be a positive integer, got {event.line_no!r}")
+    if not isinstance(event.repeat_count, int) or event.repeat_count < 1:
+        raise ValueError(f"repeat_count must be a positive integer, got {event.repeat_count!r}")
     if not event.source_file:
         raise ValueError(f"source_file is empty at line {event.line_no}")
     values = [getattr(event, name) for name in COLUMNS if name != "raw_hash"]

@@ -6,8 +6,11 @@ Every log event is stored in one table, ``events``. All queries use
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -21,6 +24,7 @@ CREATE TABLE IF NOT EXISTS events (
     raw         TEXT NOT NULL,     -- the original log text, unchanged
     line_no     INTEGER NOT NULL,  -- physical line where the entry starts (1-based)
     source_file TEXT NOT NULL,     -- file name, or path relative to the data folder
+    repeat_count INTEGER NOT NULL DEFAULT 1,  -- N for "message repeated N times", else 1
     raw_hash    TEXT NOT NULL,     -- short SHA-256 of raw
     -- Loading the same file twice adds no duplicates. raw_hash is part of the key
     -- so a rotated/rewritten file with the same name still gets its new lines stored.
@@ -34,14 +38,14 @@ CREATE TABLE IF NOT EXISTS alerts (
     id           INTEGER PRIMARY KEY,
     rule         TEXT NOT NULL,     -- e.g. ssh_brute_force
     mitre        TEXT NOT NULL,     -- MITRE ATT&CK technique id(s)
-    severity     TEXT NOT NULL,     -- low, medium or high
+    severity     TEXT NOT NULL,     -- low, medium, high or critical
     src_ip       TEXT,
     user         TEXT,
     window_start TEXT NOT NULL,     -- ISO 8601 UTC, first evidence event
     window_end   TEXT NOT NULL,     -- ISO 8601 UTC, last evidence event
-    event_count  INTEGER NOT NULL,
-    line_nos     TEXT NOT NULL,     -- JSON list of evidence line numbers
-    event_ids    TEXT NOT NULL,     -- JSON list of evidence events.id (unique across files)
+    event_count  INTEGER NOT NULL,  -- evidence log lines
+    attempt_count INTEGER NOT NULL, -- events those lines stand for (adds up repeat_count)
+    evidence     TEXT NOT NULL,     -- JSON list of {"event_id", "source_file", "line_no"}
     description  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts (rule);
@@ -60,8 +64,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     rules       TEXT NOT NULL,     -- JSON list of rule names
     mitre       TEXT NOT NULL,     -- JSON list of MITRE ATT&CK ids
     alert_ids   TEXT NOT NULL,     -- JSON list of alerts.id
-    line_nos    TEXT NOT NULL,     -- JSON list of evidence line numbers
-    event_ids   TEXT NOT NULL      -- JSON list of evidence events.id (unique across files)
+    evidence    TEXT NOT NULL      -- JSON list of {"event_id", "source_file", "line_no"}
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents (severity);
 """
@@ -82,14 +85,39 @@ def init_db(conn: sqlite3.Connection) -> None:
 
     Raises RuntimeError for a database made by an older version of this app.
     """
-    conn.executescript(SCHEMA)
-    conn.commit()
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
-    if "raw_hash" not in columns:
+    # alerts and incidents are rebuilt by soc.detect / soc.correlate, so an
+    # old layout is simply dropped and created again.
+    for table in ("alerts", "incidents"):
+        if _columns(conn, table) and "evidence" not in _columns(conn, table):
+            conn.execute(f"DROP TABLE {table}")  # table name is a constant, not user input
+    events_before = _columns(conn, "events")
+    if events_before and "raw_hash" not in events_before:
         raise RuntimeError(
             "This database was made by an older version (no raw_hash column). "
             "Delete it and load the logs again."
         )
+    if events_before and "repeat_count" not in events_before:
+        _add_repeat_count(conn)
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of a table (empty if the table does not exist)."""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _add_repeat_count(conn: sqlite3.Connection) -> None:
+    """Upgrade an older events table: add repeat_count and fill it from the raw text."""
+    from soc.ingest.classify import extract_repeat_count  # local import avoids a cycle
+
+    log.warning("Adding repeat_count to an older database. Reload the logs to also get "
+                "IPs joined from sshd sessions.")
+    with conn:
+        conn.execute("ALTER TABLE events ADD COLUMN repeat_count INTEGER NOT NULL DEFAULT 1")
+        rows = conn.execute("SELECT id, raw FROM events WHERE raw LIKE '%message repeated%'").fetchall()
+        conn.executemany("UPDATE events SET repeat_count = ? WHERE id = ?",
+                         [(extract_repeat_count(raw), event_id) for event_id, raw in rows])
 
 
 def count_by_event_type(conn: sqlite3.Connection) -> dict[str, int]:
