@@ -67,6 +67,25 @@ CREATE TABLE IF NOT EXISTS incidents (
     evidence    TEXT NOT NULL      -- JSON list of {"event_id", "source_file", "line_no"}
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents (severity);
+
+CREATE TABLE IF NOT EXISTS summaries (
+    id          INTEGER PRIMARY KEY,
+    incident_id INTEGER NOT NULL UNIQUE,  -- incidents.id (summaries are deleted when incidents are rebuilt)
+    status      TEXT NOT NULL,     -- valid, or invalid (failed checks twice; text not stored)
+    model       TEXT NOT NULL,     -- e.g. anthropic:claude-sonnet-5-5 or fake
+    title       TEXT,              -- the fields below are NULL when status = invalid
+    summary     TEXT,
+    severity_explanation TEXT,
+    next_steps  TEXT,              -- JSON list of strings
+    claims      TEXT,              -- JSON list of {"text", "event_ids"}
+    cited_event_ids TEXT NOT NULL, -- JSON list of every cited events.id
+    errors      TEXT NOT NULL,     -- JSON list of reasons the last answer was rejected
+    attempts    INTEGER NOT NULL,  -- model calls made (1 or 2)
+    shown_lines INTEGER NOT NULL,  -- evidence lines put in the prompt
+    total_lines INTEGER NOT NULL,  -- evidence lines in the incident
+    raw_response TEXT,             -- the last reply as received, for debugging
+    created_at  TEXT NOT NULL      -- ISO 8601 UTC
+);
 """
 
 

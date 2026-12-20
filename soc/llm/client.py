@@ -1,0 +1,160 @@
+"""AI model clients behind one small interface: ``summarize(prompt) -> text``.
+
+Backends:
+
+- ``AnthropicLLM``: Claude through the official ``anthropic`` SDK. Costs money.
+- ``FakeLLM``: canned answers for tests and demos. Never touches the network.
+- An Ollama (local model) backend can be added later: write a class with the
+  same ``summarize`` method and add it to ``make_client``.
+
+Settings come from the environment or ``.env``:
+
+    SOC_LLM_BACKEND    anthropic (default) or fake
+    SOC_LLM_MODEL      Claude model id (default claude-sonnet-5-5)
+    ANTHROPIC_API_KEY  your API key (never commit it)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Callable, Protocol
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_BACKEND = "anthropic"
+
+
+class LLMError(RuntimeError):
+    """The model could not give an answer (network, auth, refusal, empty reply...)."""
+
+
+class LLMClient(Protocol):
+    """Anything that can turn a prompt into text."""
+
+    name: str  # e.g. "anthropic:claude-sonnet-5-5" or "fake", saved with each summary
+
+    def summarize(self, prompt: str, *, system: str | None = None) -> str:
+        """Send ``prompt`` (and the trusted ``system`` instructions) and return the reply text."""
+        ...
+
+
+class AnthropicLLM:
+    """Claude via the Anthropic API.
+
+    The system prompt carries our instructions; the user message carries the
+    incident data (including untrusted log text inside delimiters). Keeping
+    them apart is part of the prompt-injection defence.
+    """
+
+    def __init__(self, model: str | None = None, api_key: str | None = None,
+                 max_tokens: int = 4000, client=None):
+        self.model = model or os.getenv("SOC_LLM_MODEL") or DEFAULT_MODEL
+        self.max_tokens = max_tokens
+        self.name = f"anthropic:{self.model}"
+        if client is None:
+            import anthropic  # imported here so tests and --dry-run never need it
+
+            # With no api_key the SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile).
+            client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self._client = client
+
+    def summarize(self, prompt: str, *, system: str | None = None) -> str:
+        import anthropic
+
+        request = dict(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            messages=[{"role": "user", "content": prompt}],
+            # Security logs can trip a safety classifier. If the model declines,
+            # the API re-runs the request on a fallback model it picks itself.
+            betas=["server-side-fallback-2026-07-01"],
+            extra_body={"fallbacks": "default"},
+        )
+        if system:
+            request["system"] = system
+        try:
+            response = self._client.beta.messages.create(**request)
+        except anthropic.AuthenticationError as exc:
+            raise LLMError("The Anthropic API key is missing or wrong. Set ANTHROPIC_API_KEY in .env.") from exc
+        except anthropic.RateLimitError as exc:
+            raise LLMError("Rate limited by the Anthropic API, even after retries. Try again later.") from exc
+        except anthropic.APIStatusError as exc:
+            raise LLMError(f"Anthropic API error {exc.status_code}: {exc.message}") from exc
+        except anthropic.APIConnectionError as exc:
+            raise LLMError("Could not reach the Anthropic API. Check the internet connection.") from exc
+
+        if response.stop_reason == "refusal":
+            raise LLMError("The model declined to answer (refusal).")
+        if response.stop_reason == "max_tokens":
+            raise LLMError(f"The reply was cut off at max_tokens={self.max_tokens}.")
+        text = "".join(block.text for block in response.content if block.type == "text")
+        if not text.strip():
+            raise LLMError("The model returned no text.")
+        return text
+
+
+class FakeLLM:
+    """A pretend model for tests. Never calls a network.
+
+    ``responses`` can be:
+
+    - a list of strings: returned in order, one per call (an error if it runs out);
+    - a function ``(prompt) -> str``;
+    - ``None``: a valid answer citing the first evidence line in the prompt.
+
+    Every prompt it receives is kept in ``self.prompts`` so tests can inspect it.
+    """
+
+    name = "fake"
+
+    def __init__(self, responses: list[str] | Callable[[str], str] | None = None):
+        self._responses = responses
+        self._calls = 0
+        self.prompts: list[str] = []
+        self.systems: list[str | None] = []
+
+    @property
+    def calls(self) -> int:
+        """How many times summarize was called."""
+        return self._calls
+
+    def summarize(self, prompt: str, *, system: str | None = None) -> str:
+        self.prompts.append(prompt)
+        self.systems.append(system)
+        self._calls += 1
+        if self._responses is None:
+            return _default_fake_answer(prompt)
+        if callable(self._responses):
+            return self._responses(prompt)
+        if self._calls > len(self._responses):
+            raise LLMError("FakeLLM has no more canned responses.")
+        return self._responses[self._calls - 1]
+
+
+def _default_fake_answer(prompt: str) -> str:
+    """A well-formed answer that cites the first [E<id>] tag in the prompt."""
+    import json
+
+    match = re.search(r"\[E(\d+)\]", prompt)
+    cited = [int(match.group(1))] if match else []
+    return json.dumps({
+        "title": "Fake summary",
+        "summary": "FakeLLM output for testing. No real model was called.",
+        "severity_explanation": "Not assessed (FakeLLM).",
+        "next_steps": ["Run with a real backend to get a real summary."],
+        "claims": [{"text": "The first evidence line is part of this incident.", "event_ids": cited}],
+    })
+
+
+BACKENDS = ("anthropic", "fake")
+
+
+def make_client(backend: str | None = None, model: str | None = None) -> LLMClient:
+    """Build the client named by ``backend`` (or SOC_LLM_BACKEND, default anthropic)."""
+    backend = (backend or os.getenv("SOC_LLM_BACKEND") or DEFAULT_BACKEND).lower()
+    if backend == "anthropic":
+        return AnthropicLLM(model=model)
+    if backend == "fake":
+        return FakeLLM()
+    # Room for later: if backend == "ollama": return OllamaLLM(model=model)
+    raise ValueError(f"Unknown LLM backend {backend!r}. Choose one of: {', '.join(BACKENDS)}")

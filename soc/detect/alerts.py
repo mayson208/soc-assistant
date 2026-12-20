@@ -108,12 +108,13 @@ def save_alerts(conn: sqlite3.Connection, alerts: list[Alert]) -> int:
 
     Detection always re-runs over every event, so replacing (not appending)
     is what keeps re-runs from creating duplicate alerts. Old incidents are
-    deleted too, because they point at alert ids that no longer exist
+    deleted too (with their AI summaries), because they point at alert ids that no longer exist
     (run ``python -m soc.correlate`` again to rebuild them).
     """
     rows = [_to_row(alert) for alert in alerts]
     placeholders = ", ".join("?" for _ in ALERT_COLUMNS)
     with conn:
+        conn.execute("DELETE FROM summaries")
         conn.execute("DELETE FROM incidents")
         conn.execute("DELETE FROM alerts")
         conn.executemany(

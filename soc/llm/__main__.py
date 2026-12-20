@@ -1,0 +1,114 @@
+"""Command line: write AI summaries for saved incidents.
+
+    python -m soc.llm data/soc.db --dry-run            # print the prompts, call nothing
+    python -m soc.llm data/soc.db --incident 3         # one incident
+    python -m soc.llm data/soc.db --limit 10           # the 10 worst incidents without a summary
+    python -m soc.llm data/soc.db --backend fake       # pretend model, for trying it out free
+
+Calling a real model costs money, so by default only the 5 worst incidents
+that have no valid summary yet are sent. Exit code 2 means at least one
+summary failed its checks twice and was saved as invalid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from soc.correlate import load_incidents
+from soc.db import connect
+from soc.llm.client import BACKENDS, LLMError, make_client
+from soc.llm.prompts import prompt_for_incident
+from soc.llm.summaries import save_summary, summarize_prompt, valid_summary_ids
+
+DEFAULT_LIMIT = 5
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Explain incidents in plain English with an AI model.")
+    parser.add_argument("db", help="SQLite database after python -m soc.correlate")
+    parser.add_argument("--incident", type=int, help="summarize only this incident id")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
+                        help="most incidents to summarize, worst first (default: %(default)s)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the prompts that would be sent; call no model, save nothing")
+    parser.add_argument("--force", action="store_true", help="redo incidents that already have a valid summary")
+    parser.add_argument("--backend", choices=BACKENDS, help="model backend (default: SOC_LLM_BACKEND or anthropic)")
+    parser.add_argument("--model", help="model id (default: SOC_LLM_MODEL or claude-sonnet-5-5)")
+    args = parser.parse_args(argv)
+
+    if args.limit < 1:
+        parser.error("--limit must be 1 or more")
+    if not Path(args.db).is_file():
+        print(f"No database at {args.db}. Load logs first with python -m soc.ingest.", file=sys.stderr)
+        return 1
+
+    conn = connect(args.db)
+    try:
+        incidents = load_incidents(conn)
+        if not incidents:
+            print("No incidents in the database. Run python -m soc.correlate first.", file=sys.stderr)
+            return 1
+        if args.incident is not None:
+            chosen = [inc for inc in incidents if inc.id == args.incident]
+            if not chosen:
+                print(f"No incident with id {args.incident}.", file=sys.stderr)
+                return 1
+        else:
+            done = set() if args.force or args.dry_run else valid_summary_ids(conn)
+            todo = sorted((inc for inc in incidents if inc.id not in done),
+                          key=lambda inc: (-inc.score, inc.start_time, inc.id))
+            chosen = todo[: args.limit]
+            if not chosen:
+                print("Every incident already has a valid summary (use --force to redo).")
+                return 0
+
+        if args.dry_run:
+            return _print_prompts(conn, chosen)
+
+        try:
+            client = make_client(args.backend, args.model)
+        except (ValueError, LLMError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(f"Summarizing {len(chosen)} incident(s) with {client.name}")
+        invalid = 0
+        for incident in chosen:
+            result = summarize_prompt(prompt_for_incident(conn, incident), client)
+            save_summary(conn, result)
+            lines = f"{result.shown_lines}/{result.total_lines} lines"
+            if result.valid:
+                print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}): "
+                      f"{result.summary.title}")
+            else:
+                invalid += 1
+                print(f"- #{incident.id} [{incident.severity}] INVALID after {result.attempts} calls: "
+                      f"{'; '.join(result.errors)}")
+        print(f"{len(chosen) - invalid} valid, {invalid} invalid. Saved to {args.db} (table summaries).")
+        return 2 if invalid else 0
+    finally:
+        conn.close()
+
+
+def _print_prompts(conn, incidents) -> int:
+    """Print the system prompt once, then each incident's prompt."""
+    first = True
+    for incident in incidents:
+        prompt = prompt_for_incident(conn, incident)
+        if first:
+            print("===== SYSTEM PROMPT (same for every incident) =====")
+            print(prompt.system)
+            first = False
+        print(f"\n===== INCIDENT #{incident.id} [{incident.severity} {incident.score}] "
+              f"{prompt.shown_lines} of {prompt.total_lines} lines shown, "
+              f"{prompt.omitted_lines} omitted, ~{len(prompt.system) + len(prompt.user)} characters =====")
+        print(prompt.user)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,126 @@
+"""Ask the model to explain incidents, check the answers, and save them.
+
+For each incident: build the prompt, call the model, validate the answer.
+If the answer is rejected (bad JSON, missing fields, a citation that is not
+one of the incident's evidence lines, or the model call failed), try once more
+and tell the model what was wrong. If the second answer is also rejected, the
+summary is saved with ``status = 'invalid'`` and the reasons, and its text is
+not stored as a summary (only as ``raw_response`` for debugging).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from soc.correlate.incidents import Incident
+from soc.llm.client import LLMClient, LLMError
+from soc.llm.prompts import IncidentPrompt, prompt_for_incident
+from soc.llm.validate import Summary, parse_summary
+
+MAX_ATTEMPTS = 2  # the first try plus one retry
+
+
+@dataclass
+class SummaryResult:
+    """The outcome for one incident, valid or not."""
+
+    incident_id: int
+    status: str            # "valid" or "invalid"
+    model: str
+    summary: Summary | None
+    errors: list[str] = field(default_factory=list)  # reasons from the last attempt
+    attempts: int = 0
+    shown_lines: int = 0
+    total_lines: int = 0
+    raw_response: str | None = None
+
+    @property
+    def valid(self) -> bool:
+        return self.status == "valid"
+
+
+def retry_prompt(prompt: IncidentPrompt, errors: list[str]) -> str:
+    """The original prompt plus the reasons the last answer was rejected."""
+    reasons = "\n".join(f"- {error}" for error in errors)
+    return (f"{prompt.user}\n\nYour previous answer was rejected for these reasons:\n{reasons}\n"
+            "Reply again with only the corrected JSON object. Cite only event IDs shown in the evidence block.")
+
+
+def summarize_prompt(prompt: IncidentPrompt, client: LLMClient,
+                     max_attempts: int = MAX_ATTEMPTS) -> SummaryResult:
+    """Send one prepared prompt, validating and retrying once if needed."""
+    errors: list[str] = []
+    raw: str | None = None
+    for attempt in range(1, max_attempts + 1):
+        text = prompt.user if attempt == 1 else retry_prompt(prompt, errors)
+        try:
+            raw = client.summarize(text, system=prompt.system)
+        except LLMError as exc:
+            errors, raw = [f"Model call failed: {exc}"], None
+            continue
+        summary, errors = parse_summary(raw, prompt.shown_ids)
+        if summary is not None:
+            return SummaryResult(prompt.incident_id, "valid", client.name, summary, [], attempt,
+                                 prompt.shown_lines, prompt.total_lines, raw)
+    return SummaryResult(prompt.incident_id, "invalid", client.name, None, errors, max_attempts,
+                         prompt.shown_lines, prompt.total_lines, raw)
+
+
+def summarize_incident(conn: sqlite3.Connection, incident: Incident, client: LLMClient,
+                       save: bool = True) -> SummaryResult:
+    """Build the prompt for one incident, get a checked summary, and save it."""
+    result = summarize_prompt(prompt_for_incident(conn, incident), client)
+    if save:
+        save_summary(conn, result)
+    return result
+
+
+# ---------- database ----------
+
+def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
+    """Insert or replace the summary for one incident."""
+    s = result.summary
+    with conn:
+        conn.execute(
+            """INSERT INTO summaries (incident_id, status, model, title, summary, severity_explanation,
+                   next_steps, claims, cited_event_ids, errors, attempts, shown_lines, total_lines,
+                   raw_response, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (incident_id) DO UPDATE SET
+                   status = excluded.status, model = excluded.model, title = excluded.title,
+                   summary = excluded.summary, severity_explanation = excluded.severity_explanation,
+                   next_steps = excluded.next_steps, claims = excluded.claims,
+                   cited_event_ids = excluded.cited_event_ids, errors = excluded.errors,
+                   attempts = excluded.attempts, shown_lines = excluded.shown_lines,
+                   total_lines = excluded.total_lines, raw_response = excluded.raw_response,
+                   created_at = excluded.created_at""",
+            (
+                result.incident_id, result.status, result.model,
+                s.title if s else None, s.summary if s else None, s.severity_explanation if s else None,
+                json.dumps(s.next_steps) if s else None, json.dumps(s.claims) if s else None,
+                json.dumps(s.cited_event_ids if s else []), json.dumps(result.errors),
+                result.attempts, result.shown_lines, result.total_lines, result.raw_response,
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+        )
+
+
+def load_summary(conn: sqlite3.Connection, incident_id: int) -> dict | None:
+    """The saved summary row for an incident as a dict (JSON columns decoded), or None."""
+    row = conn.execute("SELECT * FROM summaries WHERE incident_id = ?", (incident_id,)).fetchone()
+    if row is None:
+        return None
+    values = dict(zip([column[0] for column in conn.execute("SELECT * FROM summaries LIMIT 0").description],
+                      tuple(row)))
+    for name in ("next_steps", "claims", "cited_event_ids", "errors"):
+        if values[name] is not None:
+            values[name] = json.loads(values[name])
+    return values
+
+
+def valid_summary_ids(conn: sqlite3.Connection) -> set[int]:
+    """Incident ids that already have a valid summary."""
+    return {row[0] for row in conn.execute("SELECT incident_id FROM summaries WHERE status = 'valid'")}

@@ -214,10 +214,14 @@ def evidence_lookup(conn: sqlite3.Connection) -> EvidenceLookup:
 
 
 def save_incidents(conn: sqlite3.Connection, incidents: list[Incident]) -> int:
-    """Replace all stored incidents with these ones, in one transaction. Sets each incident's id."""
+    """Replace all stored incidents (and their AI summaries) with these ones, in one transaction.
+
+    Sets each incident's id.
+    """
     placeholders = ", ".join("?" for _ in INCIDENT_COLUMNS)
     sql = f"INSERT INTO incidents ({', '.join(INCIDENT_COLUMNS)}) VALUES ({placeholders})"
     with conn:
+        conn.execute("DELETE FROM summaries")  # they describe the old incidents
         conn.execute("DELETE FROM incidents")
         for incident in incidents:
             cursor = conn.execute(sql, _to_row(incident))
