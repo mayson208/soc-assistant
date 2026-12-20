@@ -53,13 +53,16 @@ TYPE_KEYWORDS: list[tuple[re.Pattern, str]] = [
 _WEAK_SUCCESS = re.compile(r"\blog(ged)? ?(in|on)\b", re.I)
 
 _DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-_USER_AFTER_WORD = re.compile(r"\b(?:user(?:name)?|account|login)\s+[\"'`]?([A-Za-z0-9._@$-]+)", re.I)
+# A lookahead, so matches can overlap: "as user root" finds both "user" and "root".
+_USER_AFTER_WORD = re.compile(r"(?=\b(?:user(?:name)?|account|login|as|for)\s+[\"'`]?([A-Za-z0-9._@$-]+))", re.I)
 _QUOTED = re.compile(r"[\"'`]([A-Za-z0-9._@$-]{1,64})[\"'`]")
 _TOKEN = re.compile(r"[^\s,;!?()\[\]{}<>\"'`]+")
 # Words that follow "user" in normal English and are never treated as a user name.
 _NOT_USERS = {"names", "name", "accounts", "account", "logged", "log", "login", "logins", "did", "do", "does",
               "was", "were", "is", "are", "has", "have", "had", "from", "with", "that", "which", "who", "the",
-              "a", "an", "and", "or", "to", "in", "on", "at", "of", "for", "by", "tried", "attempts", "ever"}
+              "a", "an", "and", "or", "to", "in", "on", "at", "of", "for", "by", "tried", "attempts", "ever",
+              "this", "it", "any", "all", "many", "much", "long", "well", "example", "each", "every",
+              "user", "users", "me", "be", "two", "one", "you", "we", "them", "there", "what", "now"}
 
 
 @dataclass
@@ -121,12 +124,14 @@ def _known_user(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def find_users(conn: sqlite3.Connection, text: str) -> list[str]:
-    """User names written as ``user X`` / ``account X`` or in quotes, that exist in the events."""
-    candidates = _USER_AFTER_WORD.findall(text) + _QUOTED.findall(text)
+    """User names written as ``user X``, ``as X``, ``for X`` or in quotes, that exist in the events."""
+    # Quoted names are taken as written; unquoted ones skip ordinary English words.
+    candidates = [(name, False) for name in _USER_AFTER_WORD.findall(text)]
+    candidates += [(name, True) for name in _QUOTED.findall(text)]
     users = []
-    for name in candidates:
+    for name, quoted in candidates:
         name = name.rstrip(".")
-        if name.lower() in _NOT_USERS or find_ips(name):
+        if (not quoted and name.lower() in _NOT_USERS) or find_ips(name):
             continue
         if _known_user(conn, name):
             users.append(name)

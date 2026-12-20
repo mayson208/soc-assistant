@@ -204,6 +204,10 @@ def test_find_users_needs_a_known_user_and_skips_english(conn):
     assert find_users(conn, "Show the 'alice' account") == ["alice"]
     assert find_users(conn, "Which user logged in?") == []      # "logged" is English, not a user
     assert find_users(conn, "user mallory") == []                # not in the logs
+    assert find_users(conn, "Did anyone log in as root? Look for a while") == ["root"]
+    load_events(conn, [make_event(500, user="user", raw="Invalid user user from 1.2.3.4", source_file="u.log")])
+    assert find_users(conn, "Did anyone log in as user root?") == ["root"]  # "user" is a word here...
+    assert find_users(conn, "What about the 'user' account?") == ["user"]   # ...and a name when quoted
 
 
 def test_find_dates_and_event_types():
@@ -258,7 +262,7 @@ def test_unknown_ip_finds_nothing_and_calls_no_model(conn):
 
 def test_question_without_filters_searches_by_meaning(conn):
     index = scenario_db(conn, "attack_scenario.log", "multi_stage_attack.log")
-    result = retrieve(index, HashEmbedder(), "publickey for alice")
+    result = retrieve(index, HashEmbedder(), "publickey")
     assert result.filters.is_empty() and result.facts is None
     assert result.chunks and result.lines
     best = result.chunks[0]

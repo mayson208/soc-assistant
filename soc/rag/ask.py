@@ -119,6 +119,9 @@ def build_rag_prompt(retrieval: Retrieval) -> RagPrompt:
     if omitted:
         header += (f" ({omitted} omitted: shown are successful logins, the first and last lines, one of each "
                    "event type, and evenly spaced lines in between)")
+    if retrieval.facts is not None:
+        header += (". A chunk holds every line of the same sshd connection, including lines with no IP or user, "
+                   "so this block can have lines the facts do not count")
     header += ". Format: [E<event_id>] <source_file>:<line_no> <original log text>"
     user = "\n".join([
         "Answer the analyst's question using the search results below.",
