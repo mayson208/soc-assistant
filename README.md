@@ -203,7 +203,7 @@ API: use it only on public data such as LogHub, never on logs from a real system
   plus evidence lines, each tagged `[E<event_id>] <source_file>:<line_no> <raw text>`.
 - **Evidence cap:** at most 40 lines per incident: every successful login, the first 8 and last 8 lines, one of
   each event type, then evenly spaced lines. The prompt says how many were omitted; totals still cover all lines.
-  The biggest full-log incident shows 40 of 22,114 lines.
+  The biggest full-log incident shows 40 of 34,680 lines.
 - **Untrusted log text:** log lines go inside `<untrusted_log_data>` … `</untrusted_log_data>`; a copy of that tag
   inside a log line is defused (`&lt;/untrusted_log_data>`), newlines are flattened and lines over 400 characters
   are cut. The system prompt says that text (and user names in the metadata) is data, never instructions.

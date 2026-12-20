@@ -104,7 +104,7 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
   cites any event not shown for that incident is rejected, so an "obey the log line" answer cannot be saved.
 - Citations are checked against the lines *shown* to the model, not all of the incident's evidence: the model
   cannot have read an omitted line, so citing one would be a guess.
-- Evidence is capped at 40 lines; the biggest full-log incident has 22,114. Successful logins are always kept.
+- Evidence is capped at 40 lines; the biggest full-log incident has 34,680. Successful logins are always kept.
 - Summaries are keyed on `incident_key` (ids change on every correlate run) and carry an evidence hash so a
   changed incident gets a fresh summary. Noise incidents are skipped.
 - Security logs can trip a model's safety classifier, so the Anthropic backend turns on server-side fallbacks
