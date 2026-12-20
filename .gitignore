@@ -1,0 +1,19 @@
+# Secrets
+.env
+
+# Raw log data (downloaded, never committed)
+data/samples/*
+!data/samples/.gitkeep
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
