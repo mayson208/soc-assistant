@@ -1,0 +1,3 @@
+timestamp,host,src_ip,dst_ip,user,event_type,raw
+2024-03-01T10:00:00Z,web01,203.0.113.9,10.0.0.5,bob,auth_fail,Failed password for bob from 203.0.113.9 port 22 ssh2
+2024-03-01 12:30:00+02:00,web01,198.51.100.1,,carol,,Accepted password for carol from 198.51.100.1 port 22 ssh2

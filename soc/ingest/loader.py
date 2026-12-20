@@ -10,10 +10,13 @@ from soc.ingest.events import EVENT_TYPES, Event
 COLUMNS = ("timestamp", "host", "src_ip", "dst_ip", "user", "event_type", "raw", "line_no", "source_file")
 
 # Parameterized: values are passed separately, never pasted into the SQL text.
-# OR IGNORE skips rows whose (source_file, line_no) is already stored.
+# ON CONFLICT ... DO NOTHING skips rows whose (source_file, line_no) is already
+# stored. (We avoid INSERT OR IGNORE: it would also silently drop rows that
+# break other rules, such as a NULL raw.)
 INSERT_SQL = (
-    f"INSERT OR IGNORE INTO events ({', '.join(COLUMNS)}) "
-    f"VALUES ({', '.join('?' for _ in COLUMNS)})"
+    f"INSERT INTO events ({', '.join(COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in COLUMNS)}) "
+    "ON CONFLICT (source_file, line_no) DO NOTHING"
 )
 
 
