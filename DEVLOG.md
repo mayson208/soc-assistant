@@ -111,6 +111,24 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
   and treats a refusal as a failed attempt (retried once, then `invalid`).
 - No real API call has been made yet (needs Rachel's approval). Tests use FakeLLM only.
 
+### Step 4 changes from the sec-analyst prompt review (2026-12-20)
+
+- The model now gets totals instead of a sample to count from: `attempt_count`, `duration_minutes`,
+  `distinct_source_ips` / `distinct_users`, a per-rule rollup with the peak attempts per 5 minutes, and a
+  header saying how many failed attempts the shown lines cover (#319: 139 of 42,991).
+- Successful logins are shown with the 3 lines before them and their session opened/closed lines, even when
+  those are not alert evidence. For `curi` (#179) that adds the session closed line 2.5 hours later, and the
+  `user_baseline` shows curi logged in 63 times from 10 IPs, which supports "real user mistyping".
+- The answer is now structured for an analyst: outcome, ATT&CK techniques, containment / investigation /
+  hardening with priorities, a false-positive check, confidence and data gaps.
+- New checks: outcome must match the metadata, techniques must be the incident's MITRE ids, containment "now"
+  only after a success or at high severity, and no IP or user name that is not in the data.
+- Lesson: the user-name check first flagged ordinary words ("same user every time"). It now checks quoted
+  names always and unquoted words only when they look like user names (digits, `_`, `.`, `@`, `-`). The prompt
+  asks the model to quote user names, so a made-up name is still caught.
+- Scoring: +2 volume bump at 10,000+ failed attempts. 12 full-log incidents gain a point; no severity changes.
+- Prompt sizes (characters, system + user): #179 about 8,900, #319 about 14,200.
+
 ## Step 5 — RAG log search (2026-12-20)
 
 - `soc/rag/`: chunks (per sshd session, per IP time window, plus a catch-all for lines with no PID or IP) that

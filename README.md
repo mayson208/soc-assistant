@@ -157,10 +157,11 @@ Settings live in `soc/correlate/config.py`; `--window-hours` changes the inciden
   evidence; the AI prompt then says so and forbids calling it a compromise).
 - **Severity score (1–10):** if any alert is critical (rule 5a root login, rule 3b known attacker logged in),
   the score is 10. Otherwise: points of the most severe alert (low 2, medium 4, high 8), plus 1 for each extra
-  *independent* rule (at most +2), plus a +1 volume bump for 1,000+ failed attempts or 50+ user names in failed or invalid-user lines, capped
-  at 9. Rules 5b and 7 are **context**: they show in the incident but add nothing. Labels: 1–3 low, 4–6 medium,
-  7–9 high, 10 critical. Brute force alone tops out at 5 (medium); brute force + spraying + enumeration is 6,
-  or 7 (high) with the volume bump; rule 3a alone is 8 (high).
+  *independent* rule (at most +2), plus a volume bump (+2 for 10,000+ failed attempts, otherwise +1 for 1,000+
+  failed attempts or 50+ user names in failed or invalid-user lines), capped at 9. `volume_bump` stores the points
+  (0, 1 or 2). Rules 5b and 7 are **context**: they show in the incident but add nothing. Labels: 1–3 low, 4–6
+  medium, 7–9 high, 10 critical. Brute force alone tops out at 6 (medium); brute force + spraying + enumeration is
+  6, or 7–8 (high) with the volume bump; rule 3a alone is 8 (high).
 - **Noise:** an incident made only of rule 5b (failed root logins) is low and has `noise = 1`; the UI collapses
   these under "Background noise" and the AI summaries skip them. If the same IP also fires rule 1, 2 or 4,
   the 5b alerts join that incident as context instead.
@@ -177,6 +178,10 @@ Incidents by severity (year 2024, default 24 h window):
 | **Total** | **8** (from 26 alerts) | **417** (from 2,187 alerts) |
 | of which noise | 2 | 11 |
 | of which volume bump | 0 | 47 |
+| of which +2 (10,000+ attempts) | 0 | 12 |
+
+The +2 bump (added after the step 4 review) raised 12 full-log incidents by one point and changed no severity
+label: 10 medium incidents went from 5 to 6, and 2 high ones from 7 to 8.
 
 The one rule 3 hit is `curi` logging in from 123.255.103.142 (full log, Dec 20 17:26:55) after 5 failed logins
 in 2 minutes, 2 of them from one `message repeated 2 times` line. It is rule 3a, so high (8), not critical.
@@ -199,25 +204,46 @@ python -m soc.llm data/soc.db --backend fake     # free pretend model, to try th
 ```
 
 Settings in `.env`: `ANTHROPIC_API_KEY`, `SOC_LLM_MODEL` (default `claude-sonnet-5-5`), `SOC_LLM_BACKEND`
-(`anthropic` or `fake`). **A real run costs money** (roughly 1.5–5k input tokens per incident), so only the worst
+(`anthropic` or `fake`). **A real run costs money** (roughly 3–6k input tokens per incident), so only the worst
 few incidents are sent unless you raise `--limit`. The Anthropic backend sends incident evidence lines to the
 API: use it only on public data such as LogHub, never on logs from a real system without approval.
 
 - **Interface:** `soc/llm/client.py` has one method, `summarize(prompt, system=...) -> text`, with an
   Anthropic backend and a `FakeLLM` for tests. An Ollama (local model) backend can be added as another class.
-- **Prompt** (`soc/llm/prompts.py`): incident metadata (rules and what they mean, MITRE ids, severity and how it
-  was scored, times, IPs, users, alerts with rule 3's `n_fail` and `first_seen_user_ip`, totals per event type)
-  plus evidence lines, each tagged `[E<event_id>] <source_file>:<line_no> <raw text>`.
-- **Evidence cap:** at most 40 lines per incident: every successful login, the first 8 and last 8 lines, one of
-  each event type, then evenly spaced lines. The prompt says how many were omitted; totals still cover all lines.
-  The biggest full-log incident shows 40 of 34,680 lines.
+- **Prompt** (`soc/llm/prompts.py`): incident metadata plus evidence lines, each tagged
+  `[E<event_id>] <source_file>:<line_no> <raw text>`. The metadata holds every total the model may quote, so it
+  never counts from the sample: severity, score and how it was scored, `volume_bump`, `outcome`
+  (`success_observed` / `no_success_observed`), start, end, `duration_minutes`, `log_coverage` (first and last
+  time in the loaded logs), `attempt_count` (failed attempts), `distinct_source_ips`, `distinct_users`, the rules
+  and what they mean, a per-rule `rule_rollup` (`alert_count`, `total_attempts`, `first`, `last`,
+  `peak_attempts_per_5min`; rule 6 notes that it chains several 30-minute windows), `mitre_attack` with
+  `mitre_names`, rule 3 alerts with `failed_attempts` and `first_seen_user_ip`, a `user_baseline` for every user
+  who logged in (successful logins in the whole log, distinct IPs, first and last success), and up to 10
+  `related_incidents` (`id`, `grouped_on`, `severity`, `rules`, `start`).
+- **Evidence cap:** at most 40 lines per incident, chosen in this order: each successful login with the 3 lines
+  before it (same IP or sshd PID) and its "session opened/closed" lines (marked `(context, not alert evidence)`
+  when they are not alert evidence); at least one line per rule; at most one "Too many authentication
+  failures" line; one line per source IP and per user name (up to 10 each); then the first, last and evenly
+  spaced lines. The header says how many lines were omitted and how many failed attempts the shown lines
+  cover, e.g. "The shown lines cover 139 of 42991 failed attempts".
 - **Untrusted log text:** log lines go inside `<untrusted_log_data>` … `</untrusted_log_data>`; a copy of that tag
   inside a log line is defused (`&lt;/untrusted_log_data>`), newlines are flattened and lines over 400 characters
   are cut. The system prompt says that text (and user names in the metadata) is data, never instructions.
-- **Answer:** strict JSON with `title`, `summary` (for a beginner), `severity_explanation`, `next_steps`, and
-  `claims`: each a statement plus the event IDs that prove it.
-- **Checks** (`soc/llm/validate.py`): the JSON must parse, every field must be present and non-empty, and every
-  cited event ID (in `claims` or as `[E123]` in the text) must be one of the lines shown for **that** incident.
+- **Answer:** strict JSON with `title` (at most 100 characters), `summary` (for a beginner), `outcome`
+  (`value` + `event_ids`), `severity_explanation`, `attack_techniques` (`id`, `name`, `why`, `event_ids`),
+  `containment` / `investigation` / `hardening` (each a list of `action`, `why`, `priority` now/today/later),
+  `false_positive_check` (`likely_benign_explanation`, `evidence_for`, `evidence_against`, `how_to_confirm`),
+  `confidence` (`level` + `reason`), 1–3 `data_gaps`, and `claims`: each a statement plus the event IDs that
+  prove it. The prompt also says: with no successful login, say so and never call it a breach;
+  `first_seen_user_ip` is a reason to verify with the user, not proof of compromise; weigh `user_baseline`;
+  every number must come from the metadata or the shown lines; no actions that need tools not mentioned
+  (say "if available").
+- **Checks** (`soc/llm/validate.py`): the JSON must parse and every field must have the right shape. Every
+  cited event ID (claims, outcome, techniques, or `[E123]` in any text) must be one of the lines shown for
+  **that** incident. `outcome` must match the metadata, and `success_observed` must cite a shown successful
+  login. Technique ids must be in the incident's `mitre_attack`. Containment can be "now" only after a
+  successful login or at high/critical severity. Any IP address, or any quoted user name (user "x") or
+  name-like word after "user"/"account" (`svc_backup01`), must appear in the metadata or the shown lines.
   A rejected answer is retried once with the reasons; if it fails again the summary is saved as `invalid`,
   with the reasons, and its text is not stored as a summary.
 - **Storage:** `summaries` is keyed on `incident_key`, so summaries survive re-running correlation. An evidence
