@@ -6,7 +6,7 @@ Every conclusion cites the exact log lines behind it.
 
 **Design rule:** rules find the attacks; the AI only explains them.
 
-> Status: steps 0–4 done (setup, ingest, detection, correlation, AI summaries). RAG and the PyQt5 UI come next.
+> Status: steps 0–5 done (setup, ingest, detection, correlation, AI summaries, log search). The PyQt5 UI comes next.
 
 ## Quick start
 
@@ -22,6 +22,8 @@ python -m soc.ingest data/samples/OpenSSH_2k.log --year 2024 --db data/soc.db
 python -m soc.detect data/soc.db  # run the detection rules, save alerts
 python -m soc.correlate data/soc.db  # group alerts into incidents
 python -m soc.llm data/soc.db --dry-run  # show the AI prompts (free; drop --dry-run to call Claude)
+python -m soc.rag index data/soc.db      # build the log search index (local, free)
+python -m soc.rag ask data/soc.db "What did 173.234.31.186 do?" --dry-run  # show the question prompt
 ```
 
 On the 2k sample this prints: other 862, auth_fail 520, preauth_disconnect 504, invalid_user 113,
@@ -48,7 +50,7 @@ soc-assistant/
 │   ├── ingest/            # read .log / .csv files into one common event shape
 │   ├── detect/            # detection rules (step 2)
 │   ├── correlate/         # group alerts into incidents (step 3)
-│   ├── rag/               # log search (step 5)
+│   ├── rag/               # log search: chunks, embeddings, filters, cited answers (step 5)
 │   ├── llm/               # AI summaries: client, prompts, validation (step 4)
 │   ├── ui/                # PyQt5 windows (step 6)
 │   └── db.py              # SQLite setup
@@ -221,6 +223,54 @@ API: use it only on public data such as LogHub, never on logs from a real system
 - **Storage:** `summaries` is keyed on `incident_key`, so summaries survive re-running correlation. An evidence
   hash marks a summary stale when its incident gains alerts or lines; stale ones are redone on the next run.
   Incidents marked `noise` are skipped (`--incident N --force` overrides).
+
+## Log search (step 5)
+
+Ask questions about the logs in plain English; the answer cites the exact lines.
+
+```bash
+python -m soc.rag index data/soc.db                                   # chunk + embed every event (local, free)
+python -m soc.rag ask data/soc.db "What did 123.255.103.142 do?" --dry-run   # print the prompt; call nothing
+python -m soc.rag ask data/soc.db "Did anyone log in as root?"        # ask Claude (costs money)
+python -m soc.rag ask data/soc.db "..." --backend fake                # free pretend model
+python -m soc.rag ask data/soc.db "what happened?" --ip 1.2.3.4 --user root --since 2024-12-20 --type auth_fail
+```
+
+- **Chunks** (`soc/rag/chunks.py`): every event goes into at least one chunk, and each chunk keeps its event ids.
+  `session` = one sshd connection (`host` + `sshd[PID]`; a gap of 10+ minutes starts a new chunk, since PIDs
+  are reused), `ip_window` = what one IP did (lines at most 10 min apart, at most 60 min per chunk), and
+  `host_window` for the rare line with neither a PID nor an IP. Chunks have at most 40 lines.
+- **Embeddings** (`soc/rag/embed.py`): sentence-transformers `all-MiniLM-L6-v2` on the CPU. The first `index`
+  run downloads it (~90 MB); log text never leaves the machine. Each chunk is embedded as a short text (kind,
+  users, event types, distinct messages) with IPs and numbers replaced by `<ip>` and `<n>`, so thousands of
+  look-alike brute-force chunks share one vector. Tests use `HashEmbedder` (hashed words, no download).
+- **Index** (`soc/rag/index.py`): chunk tables (`rag_chunks`, `rag_chunk_events`, `rag_texts`, `rag_meta`) in the
+  database, vectors in a numpy file next to it (`data/soc.db` → `data/soc.rag.npz`, gitignored). No FAISS: the
+  full log has only 5,658 distinct chunk texts, so a plain matrix product is instant. `ask` warns when the
+  events table changed after indexing.
+- **Exact filters first** (`soc/rag/search.py`): IPs, user names (`user X`, `as X`, `for X` or quoted, and only
+  names that exist in the logs), ISO dates and event-type words ("logged in", "failed password", "invalid
+  user") in the question become SQL filters; `--ip/--user/--since/--until/--type` add more. "What did
+  1.2.3.4 do?" therefore finds every line of 1.2.3.4, which embeddings alone cannot promise. Code then computes
+  exact **facts** over all matching lines (counts per event type, first/last seen, users, IPs, successful logins).
+  If an event-type word matches nothing, that filter is dropped and the prompt says so.
+- **Ranking:** the matching chunks (all chunks, if the question has no filters) are ranked by similarity to the
+  question; at most 2 chunks per identical text, chunks whose lines are already shown are skipped, and chunks
+  with a successful login are always added. Up to 8 chunks and 60 lines are shown (successful logins kept first).
+- **Incidents:** incidents for the filtered IPs/users/dates (or, with no filters, for the shown chunks' IPs and
+  times) are listed with their rule-based severity, worst first, at most 5.
+- **Answer:** same client, delimiters and checks as step 4. The question, metadata and log lines sit in
+  `<analyst_question>`, `<search_metadata>` and `<untrusted_log_data>`, with copies of those tags defused. The
+  reply must be JSON: `answer`, `found`, `claims` (each with event ids), `incident_ids`, `next_steps`. Every cited
+  event must be a shown line and every incident a shown incident; `found: false` (the data does not answer the
+  question) may have no claims. A rejected reply is retried once with the reasons. If nothing matches, no model
+  is called.
+
+On the full log (655,147 events): 176,961 chunks (157,142 session, 19,819 ip_window), 5,658 distinct texts.
+Indexing took **55 s** on a laptop CPU (chunking 11 s, embedding 42 s, saving 2 s); the vectors file is 8.7 MB.
+A question takes 0.01–0.3 s to search after the model loads (~5 s). "What did 123.255.103.142 do?" finds all 21
+lines of that IP (5 successful logins of `curi`, 8 failed attempts) plus 3 lines of the same connections that
+carry no IP, and incident #179 (rule 3a, high).
 
 ## Data and license
 

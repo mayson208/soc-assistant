@@ -110,3 +110,19 @@ Short notes on what was built and learned at each step. Add 2–3 lines per step
 - Security logs can trip a model's safety classifier, so the Anthropic backend turns on server-side fallbacks
   and treats a refusal as a failed attempt (retried once, then `invalid`).
 - No real API call has been made yet (needs Rachel's approval). Tests use FakeLLM only.
+
+## Step 5 — RAG log search (2026-12-20)
+
+- `soc/rag/`: chunks (per sshd session, per IP time window, plus a catch-all for lines with no PID or IP) that
+  keep their event ids; local sentence-transformers embeddings (all-MiniLM-L6-v2, CPU); a numpy vector file next
+  to the db; `python -m soc.rag index <db>` and `python -m soc.rag ask <db> "question" [--dry-run]`.
+- Exact lookups beat embeddings: an IP, user, date or event type in the question becomes a SQL filter, and code
+  computes exact facts (counts, first/last seen, successful logins) so the model never counts. Embeddings only
+  rank the chunks that pass the filters, or search everything when the question has no filters.
+- IPs and numbers are left out of the embedded text: 177k chunks on the full log share 5,658 distinct texts, so
+  embedding takes 42 s instead of many minutes, and FAISS is not needed.
+- User names in questions are tricky: attackers tried names like `a`, `me`, `be` and `user`, so unquoted English
+  words are ignored and only names that exist in the logs count; quote a name to force it.
+- Answers reuse step 4's client, delimiters, JSON checks and one retry; citations must be shown lines and shown
+  incidents. The validator helpers in `soc/llm/validate.py` are now shared.
+- No real API call has been made (needs Rachel's approval). Tests use HashEmbedder and FakeLLM only.
