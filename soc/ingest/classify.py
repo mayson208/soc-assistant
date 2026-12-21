@@ -19,10 +19,12 @@ _IP_PATTERNS = [
 ]
 
 # Where a user name can appear, most specific first.
+# A user name can start with a space ("Invalid user  0101 from ..." is the name " 0101"), so the
+# leading whitespace is part of the captured name: dropping it lost those names entirely.
 _USER_PATTERNS = [
-    re.compile(r"\bfor invalid user (\S*) from "),        # Failed password for invalid user bob from ...
-    re.compile(r"\b(?:Failed|Accepted) \S+ for (\S*) from "),  # Failed/Accepted password for bob from ...
-    re.compile(r"\bInvalid user (\S*) from "),            # Invalid user bob from ...
+    re.compile(r"\bfor invalid user (\s*\S*) from "),      # Failed password for invalid user bob from ...
+    re.compile(r"\b(?:Failed|Accepted) \S+ for (\s*\S*) from "),  # Failed/Accepted password for bob from ...
+    re.compile(r"\bInvalid user (\s*\S*) from "),          # Invalid user bob from ...
     re.compile(r"\binvalid user (\S+)"),                  # input_userauth_request: invalid user bob [preauth]
     re.compile(r"\buser=(\S+)"),                          # pam_unix ... user=root
     re.compile(r"authentication failures for (?:invalid user )?(\S+)"),  # Too many authentication failures for root
@@ -76,11 +78,17 @@ def extract_ip(message: str) -> str | None:
 
 
 def extract_user(message: str) -> str | None:
-    """Return the user name mentioned in the message, or None."""
+    """Return the user name mentioned in the message, or None.
+
+    The name is stored exactly as the log has it, including a leading space
+    (sshd really does log ``Invalid user  0101 from ...``). Only a name that is
+    empty or nothing but whitespace becomes None.
+    """
     for pattern in _USER_PATTERNS:
         match = pattern.search(message)
         if match:
-            return match.group(1) or None  # an empty name ("Invalid user  from") becomes None
+            name = match.group(1)
+            return name if name.strip() else None  # "Invalid user  from" has no name
     return None
 
 

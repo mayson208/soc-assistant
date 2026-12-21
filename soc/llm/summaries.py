@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from soc.correlate.incidents import Incident
-from soc.llm.client import LLMAuthError, LLMClient, LLMError, answered_by
+from soc.llm.client import LLMAuthError, LLMClient, LLMError, answered_by, last_usage
 from soc.llm.prompts import IncidentPrompt, clean_raw, prompt_for_incident
 from soc.llm.validate import Summary, parse_summary
 
@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS summaries (
     shown_lines   INTEGER NOT NULL,  -- evidence lines put in the prompt
     total_lines   INTEGER NOT NULL,  -- evidence lines in the incident
     raw_response  TEXT,              -- the last reply as received, for debugging
+    input_tokens  INTEGER,           -- tokens the model read (NULL if the backend does not report them)
+    output_tokens INTEGER,           -- tokens the model wrote
     created_at    TEXT NOT NULL      -- ISO 8601 UTC
 );
 """
@@ -59,7 +61,11 @@ def ensure_summaries_table(conn: sqlite3.Connection) -> None:
     with conn:
         if columns and "answer" not in columns:  # an earlier layout: summaries are cheap to redo
             conn.execute("DROP TABLE summaries")
+            columns = set()
         conn.executescript(SUMMARIES_SCHEMA)
+        for name in ("input_tokens", "output_tokens"):  # added later; keep old summaries
+            if columns and name not in columns:
+                conn.execute(f"ALTER TABLE summaries ADD COLUMN {name} INTEGER")
 
 
 def incident_key(incident: Incident) -> str:
@@ -99,6 +105,8 @@ class SummaryResult:
     shown_lines: int = 0
     total_lines: int = 0
     raw_response: str | None = None
+    input_tokens: int | None = None   # tokens used by all attempts (None if the backend says nothing)
+    output_tokens: int | None = None
     incident_key: str | None = None
     evidence_hash: str | None = None
     kept_previous: bool = False  # this try failed, so the earlier valid summary was left in place
@@ -136,6 +144,7 @@ def summarize_prompt(prompt: IncidentPrompt, client: LLMClient,
     """Send one prepared prompt, validating and retrying once if needed."""
     errors: list[str] = []
     raw: str | None = None
+    tokens_in = tokens_out = None
     for attempt in range(1, max_attempts + 1):
         text = prompt.user if attempt == 1 else retry_prompt(prompt, errors)
         try:
@@ -145,12 +154,18 @@ def summarize_prompt(prompt: IncidentPrompt, client: LLMClient,
         except LLMError as exc:
             errors, raw = [f"Model call failed: {exc}"], None
             continue
+        finally:
+            usage = last_usage(client)
+            if usage.get("input_tokens") is not None:
+                tokens_in = (tokens_in or 0) + usage["input_tokens"]
+            if usage.get("output_tokens") is not None:
+                tokens_out = (tokens_out or 0) + usage["output_tokens"]
         summary, errors = parse_summary(raw, getattr(prompt, "checks", None) or prompt.shown_ids)
         if summary is not None:
             return SummaryResult(prompt.incident_id, "valid", answered_by(client), summary, [], attempt,
-                                 prompt.shown_lines, prompt.total_lines, raw)
+                                 prompt.shown_lines, prompt.total_lines, raw, tokens_in, tokens_out)
     return SummaryResult(prompt.incident_id, "invalid", answered_by(client), None, errors, max_attempts,
-                         prompt.shown_lines, prompt.total_lines, raw)
+                         prompt.shown_lines, prompt.total_lines, raw, tokens_in, tokens_out)
 
 
 def summarize_incident(conn: sqlite3.Connection, incident: Incident, client: LLMClient,
@@ -180,8 +195,8 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
         conn.execute(
             """INSERT INTO summaries (incident_key, incident_id, evidence_hash, status, model, title, summary,
                    outcome, confidence, answer, claims, cited_event_ids, errors, attempts,
-                   shown_lines, total_lines, raw_response, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   shown_lines, total_lines, raw_response, input_tokens, output_tokens, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (incident_key) DO UPDATE SET
                    incident_id = excluded.incident_id, evidence_hash = excluded.evidence_hash,
                    status = excluded.status, model = excluded.model, title = excluded.title,
@@ -190,6 +205,7 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
                    cited_event_ids = excluded.cited_event_ids, errors = excluded.errors,
                    attempts = excluded.attempts, shown_lines = excluded.shown_lines,
                    total_lines = excluded.total_lines, raw_response = excluded.raw_response,
+                   input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
                    created_at = excluded.created_at""",
             (
                 result.incident_key, result.incident_id, result.evidence_hash, result.status, result.model,
@@ -198,6 +214,7 @@ def save_summary(conn: sqlite3.Connection, result: SummaryResult) -> None:
                 json.dumps(s.to_dict()) if s else None, json.dumps(s.claims) if s else None,
                 json.dumps(s.cited_event_ids if s else []), json.dumps(result.errors),
                 result.attempts, result.shown_lines, result.total_lines, result.raw_response,
+                result.input_tokens, result.output_tokens,
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             ),
         )

@@ -84,12 +84,15 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"Summarizing {len(chosen)} incident(s) with {client.name}")
         invalid = 0
+        tokens_in = tokens_out = 0
         for incident in chosen:
             try:
                 result = summarize_incident(conn, incident, client)
             except LLMAuthError as exc:  # the same for every incident: stop now, nothing is saved
                 print(f"Stopped: {exc}", file=sys.stderr)
                 return 1
+            tokens_in += result.input_tokens or 0
+            tokens_out += result.output_tokens or 0
             lines = f"{result.shown_lines}/{result.total_lines} lines"
             if result.valid:
                 print(f"- #{incident.id} [{incident.severity}] valid ({result.attempts} call(s), {lines}, "
@@ -99,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
                 kept = " (kept the earlier valid summary)" if result.kept_previous else ""
                 print(f"- #{incident.id} [{incident.severity}] INVALID after {result.attempts} calls{kept}: "
                       f"{terminal_safe('; '.join(result.errors))}")
+        if tokens_in or tokens_out:
+            print(f"Tokens: {tokens_in:,} in, {tokens_out:,} out (saved per summary in the summaries table).")
         print(f"{len(chosen) - invalid} valid, {invalid} invalid. Saved to {args.db} (table summaries).")
         return 2 if invalid else 0
     finally:

@@ -72,6 +72,8 @@ class AnthropicLLM:
         # The model that really answered the last request. With server-side fallback it can
         # differ from the one asked for, so summaries save this one.
         self.last_name: str | None = None
+        # Tokens the last request used, so a run can report what it cost.
+        self.last_usage: dict | None = None
         if client is None:
             # Without a key the SDK only fails on the first request, with a TypeError and a
             # stack trace. Check up front so the user gets one clear sentence instead.
@@ -88,6 +90,7 @@ class AnthropicLLM:
         import anthropic
 
         self.last_name = None
+        self.last_usage = None
         request = dict(
             model=self.model,
             max_tokens=self.max_tokens,
@@ -125,6 +128,10 @@ class AnthropicLLM:
             raise LLMError("The model declined to answer (refusal).")
         if response.stop_reason == "max_tokens":
             raise LLMError(f"The reply was cut off at max_tokens={self.max_tokens}.")
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.last_usage = {"input_tokens": getattr(usage, "input_tokens", None),
+                               "output_tokens": getattr(usage, "output_tokens", None)}
         answered_by = getattr(response, "model", None)
         self.last_name = f"anthropic:{answered_by}" if isinstance(answered_by, str) and answered_by else self.name
         text = "".join(block.text for block in response.content if block.type == "text")
@@ -136,6 +143,12 @@ class AnthropicLLM:
 def answered_by(client) -> str:
     """Name of the model that gave the last answer (falls back to the one asked for)."""
     return getattr(client, "last_name", None) or client.name
+
+
+def last_usage(client) -> dict:
+    """Tokens the client's last call used: {"input_tokens": n, "output_tokens": n} or {} if unknown."""
+    usage = getattr(client, "last_usage", None)
+    return dict(usage) if isinstance(usage, dict) else {}
 
 
 class FakeLLM:

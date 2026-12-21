@@ -167,7 +167,7 @@ highlights it. The screenshots in [the README](../README.md) show these three vi
 pytest -m "not slow"
 ```
 
-393 tests in the CI set, about 10 seconds (plain `pytest` runs 394: it adds a slow
+415 tests in the CI set, about 10 seconds (plain `pytest` runs 416: it adds a slow
 100,000-line ingest test). They never touch the network or a real AI API.
 
 ---

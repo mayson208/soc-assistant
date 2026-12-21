@@ -69,8 +69,18 @@ def _row(key: str, value: str) -> str:
     return f'<tr><td class="key">{escape(key)}</td><td>{value}</td></tr>'
 
 
+def show_name(value) -> str:
+    """A value for display, with invisible edges made visible.
+
+    sshd really logs user names with a leading space (" 0101"). Those are stored exactly as
+    logged, so the display quotes any name whose edges are whitespace instead of hiding it.
+    """
+    text = str(value)
+    return f'"{text}"' if text != text.strip() else text
+
+
 def _list(values: list, limit: int = 12) -> str:
-    shown = ", ".join(escape(str(v)) for v in values[:limit])
+    shown = ", ".join(escape(show_name(v)) for v in values[:limit])
     more = len(values) - limit
     return (shown + (f' <span class="muted">(+{more} more)</span>' if more > 0 else "")) or '<span class="muted">none</span>'
 
@@ -197,7 +207,8 @@ def incident_html(detail: IncidentDetail, highlight: int | None = None) -> str:
         _row("Source IPs", _list(inc.src_ips)),
         _row("Users", _list(inc.users)),
         _row("MITRE ATT&CK", _list(inc.mitre)),
-        _row("Attempts", f"{inc.attempt_count:,} failed logins / invalid users"),
+        _row("Attempts", f"{inc.attempt_count:,} failed login attempts "
+                         "(each guess counted once)"),
         _row("Outcome", "no successful login seen" if inc.no_success_observed
              else "<b>a successful login is in the evidence</b>"),
     ]

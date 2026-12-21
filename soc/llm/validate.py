@@ -246,10 +246,15 @@ def _check_actions(data: dict, checks: AnswerChecks, errors: list[str]) -> None:
 
 def _check_names(texts: list[str], checks: AnswerChecks, errors: list[str]) -> None:
     """Every IP or user name in the answer must appear in the metadata or the shown lines."""
-    known_tokens = set(_TOKEN.findall(checks.known_text))
+    check_names(texts, checks.known_text, errors)
+
+
+def check_names(texts: list[str], known_text: str, errors: list[str]) -> None:
+    """Shared by incident summaries and log-search answers: no invented IPs or user names."""
+    known_tokens = set(_TOKEN.findall(known_text))
     known_lower = {token.lower() for token in known_tokens}
     known_ips = set()  # exact IPs, so 203.0.113.5 is not "known" just because 203.0.113.50 is
-    for candidate in _IP_CANDIDATE.findall(checks.known_text):
+    for candidate in _IP_CANDIDATE.findall(known_text):
         try:
             known_ips.add(str(ipaddress.ip_address(candidate)))
         except ValueError:

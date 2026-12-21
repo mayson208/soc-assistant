@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from soc.correlate.incidents import Incident
+from soc.correlate.incidents import Incident, count_attempts
 from soc.llm.validate import AnswerChecks
 
 MAX_EVIDENCE_LINES = 40   # most log lines shown to the model per incident
@@ -80,8 +80,11 @@ RULE_EXPLANATIONS: dict[str, str] = {
     "root_login_attempt": ("One IP failed 5 or more root logins within 10 minutes. Context only: very common "
                            "background noise on internet-facing servers."),
     "distributed_attack_on_user": "5 or more different IPs failed logins against one user within 30 minutes.",
-    "preauth_disconnect_flood": ("One IP dropped 20 or more connections before logging in within 5 minutes "
-                                 "(scanning). Context only."),
+    "preauth_disconnect_flood": ("One IP dropped 20 or more connections before logging in within 5 minutes. "
+                                 "Context only. These disconnects are usually the tail of the same password "
+                                 "guesses (sshd logs a failed password and then the client drops the "
+                                 "connection), so do not describe them as separate scanning unless the "
+                                 "connection shows no failed password."),
 }
 
 MITRE_NAMES: dict[str, str] = {
@@ -140,7 +143,15 @@ FACTS AND NUMBERS:
   lines, and write user names in quotes, like user "alice".
 - Every number you write must come from the metadata or the shown lines. Only some lines are shown,
   so never count lines yourself for totals: quote the totals in the metadata (attempt_count,
-  distinct_source_ips, distinct_users, duration_minutes, rule_rollup).
+  attempt_breakdown, attempts_by_user, distinct_source_ips, distinct_users, duration_minutes,
+  rule_rollup).
+- THE SHOWN LINES ARE A SAMPLE picked by code (the first and last lines, one per rule, per IP and per
+  user name, then evenly spaced lines). The gaps between them are an artefact of that sampling, NOT
+  the real timing. Never infer intervals, regularity, rates, "every N seconds", bursts or any other
+  timing pattern from the shown lines. Timing comes only from the metadata: duration_minutes,
+  activity_bursts and rule_rollup (peak_attempts_per_5min).
+- Say which user names were actually targeted: attempts_by_user gives the attempts per name, so
+  "most guesses were for root" is a claim you can make when the numbers support it.
 - Cite evidence by its numeric event ID: the number after "E" in a tag like [E123]. Only cite IDs
   that appear in the evidence block. Every claim needs at least one citation.
 - Keep the severity you are given. Explain why it fits; do not change it.
@@ -320,17 +331,44 @@ def load_related(conn: sqlite3.Connection, incident: Incident) -> list[dict]:
              "start": row[4]} for row in found]
 
 
-def load_user_baseline(conn: sqlite3.Connection, lines: list[EvidenceLine]) -> dict[str, dict]:
-    """For every user with a successful login in the incident: their successes across the whole log."""
+def load_user_baseline(conn: sqlite3.Connection, lines: list[EvidenceLine],
+                       incident: Incident | None = None) -> dict[str, dict]:
+    """For every user with a successful login in the incident: their successes across the whole log.
+
+    Split before and after the incident start, because "63 logins from 10 IPs" counted logins that
+    had not happened yet when the incident started (and logins from the suspect IP itself), which
+    made the baseline look stronger than it was. Logins from the incident's own IPs are listed too.
+    """
     users = sorted({line.user for line in lines if line.event_type == "auth_success" and line.user})
+    start = getattr(incident, "start_time", None) if incident is not None else None
+    incident_ips = sorted(getattr(incident, "src_ips", []) or []) if incident is not None else []
     baseline = {}
     for user in users[:MAX_PER_VALUE]:
         count, ips, first, last = conn.execute(
             "SELECT COUNT(*), COUNT(DISTINCT src_ip), MIN(timestamp), MAX(timestamp) FROM events "
             "WHERE event_type = 'auth_success' AND user = ?", (user,),
         ).fetchone()
-        baseline[user] = {"successful_logins_in_log": count, "distinct_source_ips": ips,
-                          "first_success": first, "last_success": last}
+        entry = {"successful_logins_in_log": count, "distinct_source_ips": ips,
+                 "first_success": first, "last_success": last}
+        if start:
+            before, before_ips = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT src_ip) FROM events "
+                "WHERE event_type = 'auth_success' AND user = ? AND timestamp < ?", (user, start),
+            ).fetchone()
+            entry["successful_logins_before_incident"] = before
+            entry["distinct_source_ips_before_incident"] = before_ips
+            entry["successful_logins_after_incident_start"] = count - before
+            entry["note"] = ("Only the *_before_incident numbers were known when the incident started; "
+                             "the others include logins from the incident itself and later.")
+        for ip in incident_ips[:MAX_PER_VALUE]:
+            from_ip, first_ip = conn.execute(
+                "SELECT COUNT(*), MIN(timestamp) FROM events "
+                "WHERE event_type = 'auth_success' AND user = ? AND src_ip = ?", (user, ip),
+            ).fetchone()
+            if from_ip:
+                entry.setdefault("successful_logins_from_incident_ips", {})[ip] = {
+                    "logins": from_ip, "first": first_ip}
+        baseline[user] = entry
     return baseline
 
 
@@ -345,7 +383,7 @@ def load_prompt_data(conn: sqlite3.Connection, incident: Incident, lines: list[E
         alerts=load_alerts_for(conn, incident.alert_ids),
         context=load_success_context(conn, lines),
         related=load_related(conn, incident),
-        user_baseline=load_user_baseline(conn, lines),
+        user_baseline=load_user_baseline(conn, lines, incident),
         log_coverage=load_log_coverage(conn),
     )
 
@@ -540,11 +578,66 @@ def outcome_of(incident: Incident) -> str:
     return "no_success_observed" if getattr(incident, "no_success_observed", False) else "success_observed"
 
 
+def attempts_by_user(lines: list[EvidenceLine]) -> dict:
+    """Failed attempts per user name, biggest first, so the model can say who was targeted.
+
+    Counted the same way as ``attempt_count``: a connection with a failed password does not also
+    count its "Invalid user" line. Names are listed exactly as they appear in the log (a name can
+    start or end with a space).
+    """
+    per_user: Counter = Counter()
+    pids_with_failures = {line.pid for line in lines if line.event_type == "auth_fail" and line.pid is not None}
+    for line in lines:
+        if line.event_type == "auth_fail":
+            pass
+        elif line.event_type == "invalid_user":
+            if line.pid is not None and line.pid in pids_with_failures:
+                continue
+        else:
+            continue
+        per_user[line.user if line.user is not None else "(no user in the line)"] += line.repeat_count
+    total = sum(per_user.values())
+    top = per_user.most_common(MAX_PER_VALUE)
+    return {
+        "counted_attempts": total,
+        "top_users": [{"user": name, "attempts": count,
+                       "percent_of_counted": round(100 * count / total) if total else 0}
+                      for name, count in top],
+        "users_not_listed": max(0, len(per_user) - len(top)),
+    }
+
+
+BURST_GAP_MINUTES = 10  # a quiet gap this long or longer starts a new burst
+
+
+def activity_bursts(lines: list[EvidenceLine], max_bursts: int = 5) -> list[dict]:
+    """Split the incident into bursts of activity, so duration_minutes cannot hide a long quiet gap.
+
+    Incident #5 ran "113 minutes", but it was two bursts of under 90 seconds almost two hours apart.
+    """
+    stamps = sorted(line.timestamp for line in lines if line.timestamp)
+    if not stamps:
+        return []
+    bursts: list[list[str]] = [[stamps[0]]]
+    for stamp in stamps[1:]:
+        if _seconds(stamp) - _seconds(bursts[-1][-1]) >= BURST_GAP_MINUTES * 60:
+            bursts.append([stamp])
+        else:
+            bursts[-1].append(stamp)
+    out = [{"start": burst[0], "end": burst[-1],
+            "minutes": round((_seconds(burst[-1]) - _seconds(burst[0])) / 60, 1),
+            "log_lines": len(burst)} for burst in bursts]
+    if len(out) <= max_bursts:
+        return out
+    return out[:max_bursts] + [{"bursts_not_listed": len(out) - max_bursts}]
+
+
 def incident_metadata(incident: Incident, lines: list[EvidenceLine], data: PromptData | None = None) -> dict:
     """The facts about an incident the model needs, as a JSON-ready dict."""
     data = data or PromptData()
     by_id = {line.event_id: line for line in lines}
     by_type = Counter(line.event_type for line in lines)
+    failed, probes, _ = count_attempts(lines)
     duration = (_seconds(incident.end_time) - _seconds(incident.start_time)) / 60
     metadata = {
         "incident_id": incident.id,
@@ -560,7 +653,16 @@ def incident_metadata(incident: Incident, lines: list[EvidenceLine], data: Promp
         "duration_minutes": round(duration, 1),
         "log_coverage": data.log_coverage or None,
         "grouped_on": incident.group_key,
-        "attempt_count": getattr(incident, "attempt_count", sum(line.attempts for line in lines)),
+        "attempt_count": getattr(incident, "attempt_count", failed + probes),
+        "attempt_breakdown": {
+            "failed_passwords": failed,
+            "invalid_user_probes_not_already_counted": probes,
+            "note": ("A guess at a name that does not exist is logged twice on one connection "
+                     "(\"Invalid user x\" and \"Failed password for invalid user x\"). Only the failed "
+                     "password is counted for that connection, so attempt_count is one per real attempt."),
+        },
+        "attempts_by_user": attempts_by_user(lines),
+        "activity_bursts": activity_bursts(lines),
         "distinct_source_ips": len(incident.src_ips),
         "distinct_users": len(incident.users),
         "rules_fired": [{"rule": rule, "meaning": RULE_EXPLANATIONS.get(rule, "")} for rule in incident.rules],
@@ -597,7 +699,8 @@ def build_prompt(incident: Incident, lines: list[EvidenceLine], data: PromptData
     missing = len(incident.evidence) - len(lines)
     metadata = incident_metadata(incident, lines, data)
     total_attempts = metadata["attempt_count"]
-    shown_attempts = sum(line.attempts for line in evidence_shown)
+    shown_failed, shown_probes, _ = count_attempts(evidence_shown)
+    shown_attempts = shown_failed + shown_probes
 
     meta_text = defuse(json.dumps(metadata, indent=1, ensure_ascii=False))
     header = f"Evidence: showing {len(evidence_shown)} of {len(lines)} evidence log lines"
@@ -608,7 +711,10 @@ def build_prompt(incident: Incident, lines: list[EvidenceLine], data: PromptData
     header += f". The shown lines cover {shown_attempts} of {total_attempts} failed attempts"
     if missing:
         header += f". {missing} evidence lines are missing from the database"
-    header += ". Format: [E<event_id>] <source_file>:<line_no> <original log text>"
+    header += (". These lines are a SAMPLE chosen by code (first, last, one per rule / IP / user name, "
+               "then evenly spaced), so the time between them is not the real time between events: "
+               "do not read any timing pattern out of them. Format: "
+               "[E<event_id>] <source_file>:<line_no> <original log text>")
 
     user = "\n".join([
         f"Explain incident #{incident.id}.",

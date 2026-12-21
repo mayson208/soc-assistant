@@ -439,6 +439,7 @@ def test_rag_cli_without_key_prints_one_line_and_exits_1(tmp_path, capsys, monke
     capsys.readouterr()
     monkeypatch.setattr("soc.rag.__main__.load_dotenv", lambda *a, **k: None)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # a real key in .env must not change this test
     assert rag_main(["ask", str(db), f"What did {ATTACKER} do?", "--backend", "anthropic"]) == 1
     err = capsys.readouterr().err
     assert "No Anthropic API key found" in err and len(err.strip().splitlines()) == 1

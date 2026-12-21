@@ -126,30 +126,39 @@ a lie in them. Four layers keep that from mattering:
    it fits — it cannot change it. No AI output is ever an input to detection.
 2. **The model is never asked to count.** The prompt carries every total it is allowed to quote
    (`attempt_count`, `distinct_source_ips`, `duration_minutes`, per-rule rollups, a per-user
-   baseline), computed in SQL over *all* the lines. Evidence is capped at 40 lines per incident, and
+   baseline split into before and after the incident), computed in SQL over *all* the lines. Evidence is capped at 40 lines per incident, and
    the header says how many lines and failed attempts were left out, so the model knows it is looking
    at a sample.
-3. **Citations are validated, not trusted.** Answers must be strict JSON, and every event ID cited —
+3. **The shown lines are declared to be a sample.** Both the system prompt and the evidence header say
+   the lines were picked by code (first, last, one per rule / IP / user, then evenly spaced), so the model
+   must not read intervals, regularity or rates out of them — timing comes only from the metadata. A real
+   run had the model call evenly spaced lines "regular intervals" and use that as proof of scanning.
+4. **Citations are validated, not trusted.** Answers must be strict JSON, and every event ID cited —
    in claims, in the outcome, in techniques, or written loosely as `[E12]`, `[e 12]` or a bare `E12`
    anywhere in the prose — must be a line that *was shown to the model for that incident*. So must
    every ATT&CK id, every IP address and every quoted user name. The outcome must match the metadata,
    and "contain this now" is only allowed after an observed successful login or at high severity.
    A rejected answer is retried once with the reasons; if it fails again it is stored as `invalid`
    and its text is never shown as a summary. A valid older summary is never replaced by a failure.
-4. **Prompt-injection handling.** Log text goes inside `<untrusted_log_data>` delimiters, and a log
+5. **Prompt-injection handling.** Log text goes inside `<untrusted_log_data>` delimiters, and a log
    line that contains a closing tag (including fullwidth look-alikes) is defused; text shaped like an
    evidence tag is broken so one line cannot impersonate another; newlines are flattened; control,
    zero-width and bidi characters become `?`; long lines are cut. The system prompt states that log
    text and user names are data, never instructions. The real safety net, though, is layer 3: an
    answer that obeys a log line's instructions still has to cite shown lines and match the computed
-   totals, so it gets rejected by code rather than caught by good manners.
+   totals, so it gets rejected by code rather than caught by good manners. Log-search answers get the
+   same IP and user-name check as the summaries.
 
 Model answers and log text printed to a terminal also have control characters (ANSI escapes an
 attacker can hide in a log line) replaced by `?`.
 
-**Honest note:** no real Claude API call has been made in this project yet. The AI path is exercised
-end-to-end by `FakeLLM` and stub clients across 100+ tests — including the rejection paths — but the
-prompts have never been judged by a real model, and nothing in this README claims a real-model result.
+**Honest note:** the prompts have now been run against the real model once (5 incident summaries and one
+log-search question). Every answer passed the citation checks, with no invented IP or user name and no
+false compromise claim, but the review of that run found 9 defects — most of them ours, not the model's:
+`attempt_count` double-counted guesses that sshd logs twice, ingest dropped user names starting with a
+space, and the model read a timing "pattern" out of our evenly spaced line sample. All of those are fixed
+and covered by tests; the numbers quoted in summaries now match the evidence. No benchmark, accuracy
+figure or cost estimate in this README comes from a real model run.
 
 ## Limitations
 
@@ -195,7 +204,7 @@ pytest -m "not slow"   # the CI set
 python -m pyflakes soc tests scripts
 ```
 
-394 tests (393 in the CI set — one slow 100,000-line ingest test is excluded), about 10 seconds
+416 tests (415 in the CI set — one slow 100,000-line ingest test is excluded), about 10 seconds
 for the CI set on a laptop. What they cover:
 
 - **Ingest:** RFC 3164/5424, CSV, time zones, the Dec→Jan year rollover, extreme years, 128 KB CSV
@@ -338,7 +347,10 @@ Settings live in `soc/correlate/config.py`; `--window-hours` changes the inciden
   for its source IPs that overlaps it in time.
 - **Fields:** `incident_key` (stable: sha1 hex of `group_key` + `start_time`; `id` changes on every run), `title`,
   `group_key` (`ip:…` or `user:…`), `severity`, `score`, `start_time`, `end_time`, `src_ips`, `users`, `rules`,
-  `mitre`, `alert_ids`, `evidence` (`{"event_id", "source_file", "line_no"}` for every line), `attempt_count`,
+  `mitre`, `alert_ids`, `evidence` (`{"event_id", "source_file", "line_no"}` for every line), `attempt_count`
+  (**each failed attempt counted once**: sshd logs a guess at a name that does not exist twice on one
+  connection, as `Invalid user x` and then `Failed password for invalid user x`, so a connection with a
+  failed password does not also count its `Invalid user` line),
   `volume_bump`, `noise`, `related_incidents` and `no_success_observed` (1 when no successful login is in the
   evidence; the AI prompt then says so and forbids calling it a compromise).
 - **Severity score (1–10):** if any alert is critical (rule 5a root login, rule 3b known attacker logged in),
@@ -400,7 +412,10 @@ API: use it only on public data such as LogHub, never on logs from a real system
   `[E<event_id>] <source_file>:<line_no> <raw text>`. The metadata holds every total the model may quote, so it
   never counts from the sample: severity, score and how it was scored, `volume_bump`, `outcome`
   (`success_observed` / `no_success_observed`), start, end, `duration_minutes`, `log_coverage` (first and last
-  time in the loaded logs), `attempt_count` (failed attempts), `distinct_source_ips`, `distinct_users`, the rules
+  time in the loaded logs), `attempt_count` (failed attempts, each counted once) with an
+  `attempt_breakdown`, `attempts_by_user` (attempts per user name, so the model can say that 97% of the
+  guesses were for `root`), `activity_bursts` (so a long quiet gap is not hidden by `duration_minutes`),
+  `distinct_source_ips`, `distinct_users`, the rules
   and what they mean, a per-rule `rule_rollup` (`alert_count`, `total_attempts`, `first`, `last`,
   `peak_attempts_per_5min`; rule 6 notes that it chains several 30-minute windows), `mitre_attack` with
   `mitre_names`, rule 3 alerts with `failed_attempts` and `first_seen_user_ip`, a `user_baseline` for every user

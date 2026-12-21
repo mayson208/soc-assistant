@@ -272,9 +272,16 @@ def test_user_baseline_for_users_who_logged_in(conn):
     incidents = pipeline_db(conn, "success_branches.log")
     prompt = prompt_for_incident(conn, next(inc for inc in incidents if inc.group_key == "ip:198.51.100.61"))
     meta = json.loads(prompt.user.split("<incident_metadata>\n", 1)[1].split("\n</incident_metadata>", 1)[0])
-    assert meta["user_baseline"] == {"oracle": {"successful_logins_in_log": 1, "distinct_source_ips": 1,
-                                                "first_success": "2024-12-10T20:00:00.000Z",
-                                                "last_success": "2024-12-10T20:00:00.000Z"}}
+    baseline = meta["user_baseline"]["oracle"]
+    assert baseline["successful_logins_in_log"] == 1
+    assert baseline["distinct_source_ips"] == 1
+    assert baseline["first_success"] == "2024-12-10T20:00:00.000Z"
+    assert baseline["last_success"] == "2024-12-10T20:00:00.000Z"
+    # The hindsight split: the login happened during the incident, not before it.
+    assert baseline["successful_logins_before_incident"] == 0
+    assert baseline["successful_logins_after_incident_start"] == 1
+    assert baseline["successful_logins_from_incident_ips"] == {
+        "198.51.100.61": {"logins": 1, "first": "2024-12-10T20:00:00.000Z"}}
 
 
 # ---------- choosing lines ----------

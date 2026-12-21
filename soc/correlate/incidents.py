@@ -64,6 +64,37 @@ class EventInfo(NamedTuple):
     user: str | None
     event_type: str = "other"
     repeat_count: int = 1
+    pid: int | None = None   # sshd process id: one SSH connection
+
+
+def count_attempts(infos) -> tuple[int, int, set[str]]:
+    """Count failed login attempts without counting the same attempt twice.
+
+    sshd logs a guess at a name that does not exist as *two* lines on one connection:
+    "Invalid user bob from ..." and then "Failed password for invalid user bob from ...".
+    Adding both doubled the count (incident #3 said 26 attempts where 18 passwords failed).
+    So a connection (``pid``) that has a failed password counts only its ``auth_fail``
+    lines; its "Invalid user" lines are evidence of the same guesses. An "Invalid user"
+    line whose connection never reached a password prompt still counts as one attempt.
+
+    Returns (failed_passwords, invalid_user_probes, users named in either).
+    """
+    infos = list(infos)
+    pids_with_failures = {info.pid for info in infos if info.event_type == "auth_fail" and info.pid is not None}
+    failed = probes = 0
+    users: set[str] = set()
+    for info in infos:
+        if info.event_type == "auth_fail":
+            failed += info.repeat_count
+        elif info.event_type == "invalid_user":
+            if info.pid is not None and info.pid in pids_with_failures:
+                continue  # the same guess, already counted as a failed password
+            probes += info.repeat_count
+        else:
+            continue
+        if info.user:
+            users.add(info.user)
+    return failed, probes, users
 
 
 # events.id -> EventInfo
@@ -245,23 +276,22 @@ def build_incident(key: str, alerts: list[Alert], lookup: EvidenceLookup | None 
     items = {item for alert in alerts for item in alert.evidence}
     src_ips = {alert.src_ip for alert in alerts if alert.src_ip}
     users = {alert.user for alert in alerts if alert.user}
-    attempts = 0
-    attempt_users: set[str] = set()  # users named in failed logins / invalid users (for the volume bump)
     success_seen = any(alert.rule in SUCCESS_RULES for alert in alerts)
+    infos = []
     for item in items:
         info = lookup.get(item.event_id)
         if info is None:
             continue
+        infos.append(info)
         if info.src_ip:
             src_ips.add(info.src_ip)
         if info.user:
             users.add(info.user)
-        if info.event_type in ATTEMPT_TYPES:
-            attempts += info.repeat_count
-            if info.user:
-                attempt_users.add(info.user)
         if info.event_type == "auth_success":
             success_seen = True
+    # Failed passwords plus probes that never reached a password: each attempt counted once.
+    failed, probes, attempt_users = count_attempts(infos)
+    attempts = failed + probes
 
     mitre = {part.strip() for alert in alerts for part in alert.mitre.split(",") if part.strip()}
     # "Too many authentication failures" lines: citable evidence, never counted (weight 0).
@@ -325,10 +355,10 @@ def build_incidents(alerts: list[Alert], lookup: EvidenceLookup | None = None,
 def evidence_lookup(conn: sqlite3.Connection) -> EvidenceLookup:
     """Map every evidence event id of every saved alert to its EventInfo."""
     rows = conn.execute(
-        "SELECT id, src_ip, user, event_type, repeat_count FROM events WHERE id IN "
+        "SELECT id, src_ip, user, event_type, repeat_count, pid FROM events WHERE id IN "
         "(SELECT DISTINCT json_extract(j.value, '$.event_id') FROM alerts, json_each(alerts.evidence) AS j)"
     ).fetchall()
-    return {row[0]: EventInfo(row[1], row[2], row[3], row[4]) for row in rows}
+    return {row[0]: EventInfo(row[1], row[2], row[3], row[4], row[5]) for row in rows}
 
 
 def max_auth_lines(conn: sqlite3.Connection) -> MaxAuthLines:

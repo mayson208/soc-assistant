@@ -209,4 +209,37 @@ the old README had been repeating since step 1 (`preauth_disconnect` 504 — it 
 `max_auth_exceeded` when step 3 split that event type out, and the README was never updated).
 
 **Lesson:** documentation drifts exactly like code, and the only fix is to run every command you
-document. Final state: 393 tests, pyflakes clean, no real Claude call ever made.
+document.
+
+## Step 8 — The first real Claude run
+
+Five incident summaries and one log-search question were finally sent to `claude-sonnet-5-5`. Every
+answer was accepted on the first attempt, with no invented IP or user name, no false compromise claim
+and no citation of a line the model had not been shown — the guard rails held. The review of those
+answers found **9 defects, and most of them were ours**:
+
+- **`attempt_count` double-counted.** sshd logs a guess at a name that does not exist twice on one
+  connection (`Invalid user x`, then `Failed password for invalid user x`), and correlation added both.
+  So the model was told "26 attempts" where 18 passwords had failed (#5: 81 vs 46, #8: 295 vs 286) —
+  and it dutifully repeated our number. Now a connection with a failed password does not also count its
+  `Invalid user` line, and the prompt carries the breakdown.
+- **Ingest silently dropped user names starting with a space.** sshd really logs `Invalid user  0101`
+  (two spaces). `(\S*)` matched nothing, so the name became NULL and `distinct_users` was too low — the
+  model said "6 user names" where there were 7. Names are now stored exactly as logged, and the UI quotes
+  any name whose edges are whitespace so it is not invisible.
+- **Our line sampling invented a pattern.** For #8 the model said the disconnects repeat "at regular
+  intervals" and used that as evidence of scanning. The shown lines are ~30 s apart only because the code
+  picks evenly spaced lines; the real gap is ~2 s. The prompt now states loudly that the lines are a
+  sample and that timing may only come from the metadata.
+- Plus: no attempts-per-user in the metadata (which is why #8 missed that 97% of guesses were for
+  `root`), a `user_baseline` that counted logins from after the incident, no burst list (so "113 minutes"
+  hid a two-hour gap between two 90-second bursts), misleading "scanning" wording for disconnects that
+  followed a failed password, no IP/user-name check on log-search answers, and no token usage recorded.
+
+All of the above are fixed with tests (FakeLLM only), and incidents #3, #5 and #8 were re-run against the
+real model to confirm the numbers now match the evidence.
+
+**Lesson, and the biggest one of the project:** the model was not the unreliable part. It repeated our
+own bad numbers faithfully and reasoned correctly from the data it was given, so every wrong sentence in
+the output traced back to a wrong number or a missing caveat in the prompt. Validators catch invention;
+they cannot catch *our* arithmetic. Final state: 415 tests, pyflakes clean.
