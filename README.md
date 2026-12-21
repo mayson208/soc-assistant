@@ -1,6 +1,10 @@
 # AI SOC Analyst Assistant
 
 [![tests](https://github.com/mayson208/soc-assistant/actions/workflows/tests.yml/badge.svg)](https://github.com/mayson208/soc-assistant/actions/workflows/tests.yml)
+![pytest](https://img.shields.io/badge/pytest-416%20passing-10B981)
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+
+> **Quick Navigation:** [What It Does](#what-it-does) · [Architecture](#architecture) · [Quickstart](#quickstart) · [AI Safety & Guardrails](#how-ai-is-used-safely) · [3-Min Demo](docs/DEMO.md) · [Companion ML Classifier](https://github.com/mayson208/soc-log-classifier)
 
 A desktop app and command-line tool that turns raw SSH logs into reviewed security incidents.
 Deterministic rules (plain Python and Pandas) find the attacks and score their severity; related
